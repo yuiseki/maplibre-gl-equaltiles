@@ -14,6 +14,11 @@ const browser = await chromium.launch({
   args: ["--ignore-gpu-blocklist", "--enable-gpu", "--use-gl=angle", "--use-angle=gl-egl"],
 });
 const page = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+// Record main-thread long tasks (> 50 ms) from the start of each page.
+await page.addInitScript(() => {
+  (window as any).__long = [];
+  new PerformanceObserver((l) => { for (const e of l.getEntries()) (window as any).__long.push(e.duration); }).observe({ type: "longtask", buffered: true });
+});
 const errors: string[] = [];
 page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") errors.push(`${m.type()}: ${m.text()}`); });
 page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
@@ -26,7 +31,10 @@ for (const h of hashes.length ? hashes : ["10/35.681/139.767"]) {
     const ext = gl.getExtension("WEBGL_debug_renderer_info");
     return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : "?";
   }).catch(() => "?");
-  const file = `${outDir}/${h.replaceAll("/", "_")}.png`;
+  const long: number[] = await page.evaluate(() => (window as any).__long);
+  const loadMs = await page.evaluate(() => performance.now());
+  console.log(`  long tasks: ${long.length}, total ${long.reduce((a, b) => a + b, 0).toFixed(0)} ms, max ${Math.max(0, ...long).toFixed(0)} ms; page time ${loadMs.toFixed(0)} ms`);
+  const file = `${outDir}/${(process.env.TAG ?? "") + h.replaceAll("/", "_")}.png`;
   await page.screenshot({ path: file });
   console.log(file, renderer);
 }

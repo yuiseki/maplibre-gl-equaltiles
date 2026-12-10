@@ -1,11 +1,25 @@
 /** maplibregl.addProtocol handler: equaltiles://<bundle url>[/{z}/{x}/{y}] */
-import { EqualTilesArchive, type ArchiveOptions } from "./archive.js";
+import type { ArchiveOptions, EqualTilesArchive } from "./archive.js";
+import { LocalBackend, WorkerBackend, type Backend, type WorkerLike } from "./backend.js";
 
 export interface RequestParameters {
   url: string;
 }
 
+export interface ProtocolOptions extends Omit<ArchiveOptions, "readTile" | "index"> {
+  /** Protocol name in URLs. Default "equaltiles". */
+  scheme?: string;
+  /**
+   * Web Workers that build the tiles. 0 builds them in this thread. Default: 1 where workers exist
+   * and a worker factory is available, else 0.
+   */
+  workers?: number;
+  /** Makes one worker. The package entry point supplies a bundled one. */
+  createWorker?: () => WorkerLike;
+}
+
 const ZXY = /^(.*)\/(\d+)\/(\d+)\/(\d+)(?:\.[a-z]+)?$/;
+const trim = (u: string) => u.replace(/\/+$/, "");
 
 /**
  * Register with `maplibregl.addProtocol("equaltiles", protocol.tile)`.
@@ -14,27 +28,27 @@ const ZXY = /^(.*)\/(\d+)\/(\d+)\/(\d+)(?:\.[a-z]+)?$/;
  * - `equaltiles://https://host/bundle/{z}/{x}/{y}` returns one Web Mercator vector tile (MVT).
  */
 export class Protocol {
-  private readonly archives = new Map<string, EqualTilesArchive>();
-  private readonly options: ArchiveOptions;
   readonly scheme: string;
+  readonly backend: Backend;
+  private local?: LocalBackend;
 
-  constructor(options: ArchiveOptions & { scheme?: string } = {}) {
-    const { scheme, ...rest } = options;
+  constructor(options: ProtocolOptions = {}) {
+    const { scheme, workers, createWorker, ...archive } = options;
     this.scheme = scheme ?? "equaltiles";
-    this.options = rest;
+    const n = workers ?? (createWorker && typeof Worker !== "undefined" ? 1 : 0);
+    if (n > 0) {
+      if (!createWorker) throw new Error("EqualTiles: workers > 0 needs createWorker");
+      this.backend = new WorkerBackend(createWorker, n, archive);
+    } else {
+      this.local = new LocalBackend(archive);
+      this.backend = this.local;
+    }
   }
 
-  /** The archive for a bundle URL (one per URL, shared by all requests). */
-  archive(baseUrl: string): EqualTilesArchive {
-    const key = baseUrl.replace(/\/+$/, "");
-    let a = this.archives.get(key);
-    if (!a) { a = new EqualTilesArchive(key, this.options); this.archives.set(key, a); }
-    return a;
-  }
-
-  /** Adds an archive made elsewhere (for example with a custom tile reader). */
+  /** Adds an archive made elsewhere (for example with a custom tile reader). Only without workers. */
   add(archive: EqualTilesArchive): void {
-    this.archives.set(archive.baseUrl, archive);
+    if (!this.local) throw new Error("EqualTiles: add() works only with workers: 0");
+    this.local.add(archive);
   }
 
   tile = async (params: RequestParameters, abortController?: AbortController): Promise<{ data: ArrayBuffer | Record<string, unknown> }> => {
@@ -44,16 +58,15 @@ export class Protocol {
     const m = ZXY.exec(rest);
     if (m) {
       const [, base, z, x, y] = m;
-      const data = await this.archive(base).mercatorTile(+z, +x, +y, abortController?.signal);
-      return { data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer };
+      return { data: await this.backend.tile(trim(base), +z, +x, +y, abortController?.signal) };
     }
     return { data: await this.tileJson(rest) };
   };
 
   /** TileJSON for a bundle. Zoom range: the HEALPix orders mapped to Mercator zooms. */
   async tileJson(baseUrl: string): Promise<Record<string, unknown>> {
-    const base = baseUrl.replace(/\/+$/, "");
-    const idx = await this.archive(base).index();
+    const base = trim(baseUrl);
+    const idx = await this.backend.index(base);
     return {
       tilejson: "3.0.0",
       tiles: [`${this.scheme}://${base}/{z}/{x}/{y}`],

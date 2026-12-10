@@ -8,10 +8,12 @@ import { equalTilesStyle } from "./style.ts";
 setWorkerUrl(workerUrl);
 
 // The OSM base bundle stores "earth" (land) only down to order 9; finer tiles inherit it from there.
-const protocol = new Protocol({ layerMaxOrder: { earth: 9 } });
+const params = new URLSearchParams(location.search);
+// ?workers=0 builds tiles on the main thread (for comparison).
+const workers = params.has("workers") ? Number(params.get("workers")) : undefined;
+const protocol = new Protocol({ layerMaxOrder: { earth: 9 }, workers });
 addProtocol("equaltiles", protocol.tile);
 
-const params = new URLSearchParams(location.search);
 const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";
 
 const map = new MaplibreMap({

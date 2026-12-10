@@ -63,6 +63,8 @@ See [`example/style.ts`](example/style.ts) for a full style.
 | `cacheSize` | `256` | Decoded EqualTiles tiles kept in memory, shared by neighbouring Mercator tiles. |
 | `buffer` | `64` | Clip buffer around each Mercator tile, in tile units (extent 4096). |
 | `scheme` | `"equaltiles"` | The protocol name used in URLs. |
+| `workers` | `1` | Web Workers that fetch, decode, reproject and encode. `0` does the work on the calling thread (the default in Node). Neighbouring tiles go to the same worker so they share its cache. |
+| `createWorker` | bundled | Makes one worker. The package ships its worker inlined (a Blob URL); pass your own if a Content Security Policy forbids that. |
 
 ## How a zoom picks a HEALPix order
 
@@ -75,7 +77,8 @@ are found by walking HEALPix neighbours from the tile under its centre (usually 
 
 - The TileJSON minimum zoom is `minOrder + 2` (z6 for the OSM base bundle). Below that, one
   Mercator tile would need hundreds of EqualTiles tiles, so nothing is drawn.
-- The work runs on the main thread, where MapLibre calls protocol handlers.
+- MapLibre calls protocol handlers on the main thread; the handler only forwards the request to
+  a worker, so the main thread stays free while tiles are built.
 - Polygons are cut at EqualTiles tile edges, and those cuts stay in the output. Fills look right;
   an outline drawn with a `line` layer on polygon edges would show the cuts.
 - Vector bundles only; elevation and raster bundles are not read yet.

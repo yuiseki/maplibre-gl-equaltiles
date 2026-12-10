@@ -1,0 +1,137 @@
+/** Where the work happens: in this thread, or in Web Workers. Both answer the same two questions. */
+import { EqualTilesArchive, type ArchiveOptions, type EqualTilesIndex } from "./archive.js";
+
+export interface Backend {
+  /** One Mercator vector tile (MVT bytes, possibly empty). */
+  tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer>;
+  /** The bundle's index.json. */
+  index(base: string): Promise<EqualTilesIndex>;
+}
+
+/** Runs everything in the calling thread. Used in Node, in tests, and inside each worker. */
+export class LocalBackend implements Backend {
+  private readonly archives = new Map<string, EqualTilesArchive>();
+  constructor(private readonly options: ArchiveOptions = {}) {}
+
+  archive(base: string): EqualTilesArchive {
+    let a = this.archives.get(base);
+    if (!a) { a = new EqualTilesArchive(base, this.options); this.archives.set(base, a); }
+    return a;
+  }
+
+  add(archive: EqualTilesArchive): void {
+    this.archives.set(archive.baseUrl, archive);
+  }
+
+  async tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+    const b = await this.archive(base).mercatorTile(z, x, y, signal);
+    return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+  }
+
+  index(base: string): Promise<EqualTilesIndex> {
+    return this.archive(base).index();
+  }
+}
+
+/** Messages between the page and a worker. */
+export type WorkerRequest =
+  | { type: "init"; options: Omit<ArchiveOptions, "readTile" | "index"> }
+  | { type: "tile"; id: number; base: string; z: number; x: number; y: number }
+  | { type: "index"; id: number; base: string }
+  | { type: "cancel"; id: number };
+
+export type WorkerResponse =
+  | { id: number; ok: true; data: ArrayBuffer | EqualTilesIndex }
+  | { id: number; ok: false; error: string; aborted?: boolean };
+
+/** The worker side: turns requests into responses. Kept free of `self` so tests can drive it. */
+export function createWorkerHandler(
+  post: (msg: WorkerResponse, transfer?: Transferable[]) => void,
+  makeBackend: (options: ArchiveOptions) => LocalBackend = (o) => new LocalBackend(o),
+) {
+  let backend = makeBackend({});
+  const running = new Map<number, AbortController>();
+  return async (msg: WorkerRequest): Promise<void> => {
+    if (msg.type === "init") { backend = makeBackend(msg.options); return; }
+    if (msg.type === "cancel") { running.get(msg.id)?.abort(); return; }
+    const ac = new AbortController();
+    running.set(msg.id, ac);
+    try {
+      if (msg.type === "tile") {
+        const data = await backend.tile(msg.base, msg.z, msg.x, msg.y, ac.signal);
+        post({ id: msg.id, ok: true, data }, [data]);
+      } else {
+        post({ id: msg.id, ok: true, data: await backend.index(msg.base) });
+      }
+    } catch (e) {
+      const aborted = ac.signal.aborted;
+      post({ id: msg.id, ok: false, error: e instanceof Error ? e.message : String(e), aborted });
+    } finally {
+      running.delete(msg.id);
+    }
+  };
+}
+
+/** The minimal part of a Worker the pool uses (so tests can pass a fake). */
+export interface WorkerLike {
+  postMessage(msg: WorkerRequest, transfer?: Transferable[]): void;
+  onmessage: ((ev: { data: WorkerResponse }) => void) | null;
+  terminate(): void;
+}
+
+/**
+ * Sends requests to a few workers. Tiles near each other go to the same worker, so they share its
+ * cache of decoded EqualTiles tiles (one EqualTiles tile feeds several Mercator tiles).
+ */
+export class WorkerBackend implements Backend {
+  private readonly workers: WorkerLike[];
+  private nextId = 1;
+  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+
+  constructor(createWorker: () => WorkerLike, count: number, options: Omit<ArchiveOptions, "readTile" | "index">) {
+    this.workers = Array.from({ length: Math.max(1, count) }, () => {
+      const w = createWorker();
+      w.onmessage = (ev) => {
+        const r = ev.data, p = this.pending.get(r.id);
+        if (!p) return;
+        this.pending.delete(r.id);
+        if (r.ok) p.resolve(r.data);
+        else { const e = new Error(r.error); if (r.aborted) e.name = "AbortError"; p.reject(e); }
+      };
+      w.postMessage({ type: "init", options });
+      return w;
+    });
+  }
+
+  /** Worker for a tile: by its ancestor 3 zooms up, so a block of 8x8 tiles shares one worker. */
+  workerFor(z: number, x: number, y: number): number {
+    const s = Math.max(0, z - 3), h = ((x >> (z - s)) * 73856093) ^ ((y >> (z - s)) * 19349663) ^ (s * 83492791);
+    return Math.abs(h) % this.workers.length;
+  }
+
+  private send<T>(w: number, msg: WorkerRequest & { id: number }, signal?: AbortSignal): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (signal?.aborted) { reject(Object.assign(new Error("aborted"), { name: "AbortError" })); return; }
+      this.pending.set(msg.id, { resolve: resolve as (v: unknown) => void, reject });
+      signal?.addEventListener("abort", () => {
+        // Settle now: MapLibre has moved on, whatever the worker still sends is dropped.
+        if (!this.pending.delete(msg.id)) return;
+        this.workers[w].postMessage({ type: "cancel", id: msg.id });
+        reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      }, { once: true });
+      this.workers[w].postMessage(msg);
+    });
+  }
+
+  tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+    return this.send(this.workerFor(z, x, y), { type: "tile", id: this.nextId++, base, z, x, y }, signal);
+  }
+
+  index(base: string): Promise<EqualTilesIndex> {
+    return this.send(0, { type: "index", id: this.nextId++, base });
+  }
+
+  terminate(): void {
+    for (const w of this.workers) w.terminate();
+  }
+}

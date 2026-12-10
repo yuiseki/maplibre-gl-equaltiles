@@ -1,6 +1,17 @@
-export { Protocol } from "./protocol.js";
+import { Protocol as BaseProtocol, type ProtocolOptions } from "./protocol.js";
+import EqualTilesWorker from "./worker.ts?worker&inline";
+
+/** The protocol, building tiles in a bundled Web Worker by default (see ProtocolOptions.workers). */
+export class Protocol extends BaseProtocol {
+  constructor(options: ProtocolOptions = {}) {
+    super({ createWorker: () => new EqualTilesWorker() as never, ...options });
+  }
+}
+export type { ProtocolOptions, RequestParameters } from "./protocol.js";
 export { EqualTilesArchive, decodeMlt } from "./archive.js";
 export type { ArchiveOptions, EqualTilesIndex, RawTileReader } from "./archive.js";
+export { LocalBackend, WorkerBackend, createWorkerHandler } from "./backend.js";
+export type { Backend, WorkerLike, WorkerRequest, WorkerResponse } from "./backend.js";
 export { chooseOrder, coverBounds } from "./cover.js";
 export { tileBounds } from "./mercator.js";
 export { encodeMvt } from "./mvt.js";
