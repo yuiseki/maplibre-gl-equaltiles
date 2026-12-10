@@ -1,8 +1,8 @@
 /** Moves features of one EqualTiles tile into the pixel space of one Web Mercator tile. */
-import { clipLine, clipRing, type Pt } from "./clip.ts";
-import { makeProjector, tileBounds } from "./mercator.ts";
-import { MVT_LINESTRING, MVT_POINT, MVT_POLYGON, type MvtFeature, type PropValue } from "./mvt.ts";
-import { xyfToLonLat, type HpxCell } from "./vendor/healpix.ts";
+import { clipLine, clipRing, type Pt } from "./clip.js";
+import { makeProjector, tileBounds } from "./mercator.js";
+import { MVT_LINESTRING, MVT_POINT, MVT_POLYGON, type MvtFeature, type PropValue } from "./mvt.js";
+import { xyfToLonLat, type HpxCell } from "./vendor/healpix.js";
 
 /** A decoded source feature: integer coordinates in the EqualTiles tile (y up), parts as MLT gives them. */
 export interface SourceFeature {

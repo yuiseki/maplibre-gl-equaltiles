@@ -1,6 +1,6 @@
 /** Which EqualTiles (HEALPix NESTED) tiles a Web Mercator tile needs. */
-import { hpxBoundary, hpxNeighbors, lonLatToNest } from "./vendor/healpix.ts";
-import type { LonLatBounds } from "./mercator.ts";
+import { hpxBoundary, hpxNeighbors, lonLatToNest } from "./vendor/healpix.js";
+import type { LonLatBounds } from "./mercator.js";
 
 /** Side of a HEALPix tile at order 0, in Earth radii: sqrt(4π/12). */
 const HPX_SIDE0 = Math.sqrt(Math.PI / 3);
