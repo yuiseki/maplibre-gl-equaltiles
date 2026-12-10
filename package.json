@@ -1,0 +1,51 @@
+{
+  "name": "maplibre-gl-equaltiles",
+  "version": "0.1.0",
+  "description": "Show EqualTiles (equal-area HEALPix map tiles) in MapLibre GL JS",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "maplibre",
+    "maplibre-gl",
+    "healpix",
+    "equaltiles",
+    "pmtiles",
+    "mlt"
+  ],
+  "main": "./build/index.umd.cjs",
+  "module": "./build/index.js",
+  "types": "./build/index.d.ts",
+  "files": [
+    "build"
+  ],
+  "exports": {
+    ".": {
+      "types": "./build/index.d.ts",
+      "import": "./build/index.js",
+      "require": "./build/index.umd.cjs"
+    }
+  },
+  "scripts": {
+    "dev": "vite -c vite.config.example.ts",
+    "build": "vite build && tsc -p tsconfig.build.json",
+    "build:example": "vite build -c vite.config.example.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "maplibre-gl": ">=5.0.0"
+  },
+  "dependencies": {
+    "@maplibre/mlt": "^1.4.0",
+    "pbf": "^5.2.1",
+    "pmtiles": "^4.5.0"
+  },
+  "devDependencies": {
+    "@mapbox/vector-tile": "^3.0.0",
+    "@types/node": "^26.6.12",
+    "maplibre-gl": "^6.22.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}
