@@ -30,7 +30,8 @@
     "build": "vite build && tsc -p tsconfig.build.json",
     "build:example": "vite build -c vite.config.example.ts",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "shoot": "tsx scripts/shoot.ts"
   },
   "peerDependencies": {
     "maplibre-gl": ">=5.0.0"
@@ -44,8 +45,15 @@
     "@mapbox/vector-tile": "^3.0.0",
     "@types/node": "^26.6.12",
     "maplibre-gl": "^6.22.0",
+    "playwright": "^1.66.0",
+    "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vite": "^8.4.2",
     "vitest": "^5.1.2"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yuiseki/maplibre-gl-equaltiles.git"
+  },
+  "author": "yuiseki"
 }

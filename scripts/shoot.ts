@@ -1,0 +1,34 @@
+// Open the example in headless Chromium on the GPU and save screenshots.
+// Usage: tsx scripts/shoot.ts <out-dir> [hash ...]   e.g. 10/35.681/139.767
+import { chromium } from "playwright";
+import { mkdirSync } from "node:fs";
+
+const [outDir, ...hashes] = process.argv.slice(2);
+mkdirSync(outDir, { recursive: true });
+const base = process.env.EXAMPLE_URL ?? "http://127.0.0.1:5180/";
+const env = { ...process.env } as Record<string, string>;
+delete env.DISPLAY; delete env.WAYLAND_DISPLAY;
+const browser = await chromium.launch({
+  executablePath: process.env.CHROMIUM_PATH,
+  env,
+  args: ["--ignore-gpu-blocklist", "--enable-gpu", "--use-gl=angle", "--use-angle=gl-egl"],
+});
+const page = await browser.newPage({ viewport: { width: 1024, height: 768 } });
+const errors: string[] = [];
+page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") errors.push(`${m.type()}: ${m.text()}`); });
+page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+for (const h of hashes.length ? hashes : ["10/35.681/139.767"]) {
+  await page.goto(`${base}#${h}`);
+  await page.waitForFunction(() => (window as any).map?.loaded() && (window as any).map?.areTilesLoaded(), null, { timeout: 60000 }).catch(() => errors.push(`timeout waiting for tiles at ${h}`));
+  await page.waitForTimeout(500);
+  const renderer = await page.evaluate(() => {
+    const gl = (window as any).map.painter.context.gl as WebGL2RenderingContext;
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : "?";
+  }).catch(() => "?");
+  const file = `${outDir}/${h.replaceAll("/", "_")}.png`;
+  await page.screenshot({ path: file });
+  console.log(file, renderer);
+}
+console.log(errors.length ? errors.join("\n") : "no console errors");
+await browser.close();

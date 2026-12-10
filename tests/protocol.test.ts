@@ -25,6 +25,40 @@ function fakeArchive(points: { lon: number; lat: number; name: string }[], reads
 
 const decode = (data: ArrayBuffer) => new VectorTile(new PbfReader(new Uint8Array(data)));
 
+/** A fake bundle whose "earth" layer (one polygon filling the tile) exists only up to order 9, like the OSM base bundle. */
+function earthUpTo9(reads: string[] = []) {
+  return (opts: { layerMaxOrder?: Record<string, number> }) => new EqualTilesArchive("https://example.test/b", {
+    index, ...opts,
+    readTile: async (face, order, ix, iy) => {
+      reads.push(`${face}/${order}/${ix}/${iy}`);
+      if (order > 9) return undefined;
+      return encodeTile([{ name: "earth", extent: 4096, features: [{ geometry: { type: "Polygon", coordinates: [[[0, 0], [4096, 0], [4096, 4096], [0, 4096]]] }, properties: { kind: "earth" } }] }]);
+    },
+  });
+}
+
+describe("layerMaxOrder", () => {
+  it("without it, a z14 tile over land has no earth (the bundle stops earth at order 9)", async () => {
+    const proto = new Protocol();
+    proto.add(earthUpTo9()({}));
+    const { data } = await proto.tile({ url: "equaltiles://https://example.test/b/14/14552/6451" });
+    expect(decode(data as ArrayBuffer).layers.earth).toBeUndefined();
+  });
+  it("with { earth: 9 }, the z14 tile takes earth from order 9 and covers the whole tile", async () => {
+    const reads: string[] = [];
+    const proto = new Protocol();
+    proto.add(earthUpTo9(reads)({ layerMaxOrder: { earth: 9 } }));
+    const { data } = await proto.tile({ url: "equaltiles://https://example.test/b/14/14552/6451" });
+    const earth = decode(data as ArrayBuffer).layers.earth;
+    expect(earth.length).toBeGreaterThan(0);
+    expect(reads.some((r) => r.split("/")[1] === "9")).toBe(true);
+    // The union of the pieces covers the tile: its corners and centre are inside some piece.
+    const rings = Array.from({ length: earth.length }, (_, i) => earth.feature(i).loadGeometry()[0]);
+    const inside = (x: number, y: number) => rings.some((r) => { let c = false; for (let i = 0, j = r.length - 1; i < r.length; j = i++) if ((r[i].y > y) !== (r[j].y > y) && x < ((r[j].x - r[i].x) * (y - r[i].y)) / (r[j].y - r[i].y) + r[i].x) c = !c; return c; });
+    for (const [x, y] of [[1, 1], [4095, 1], [1, 4095], [4095, 4095], [2048, 2048]]) expect(inside(x, y)).toBe(true);
+  });
+});
+
 describe("Protocol", () => {
   it("returns TileJSON for a bundle URL", async () => {
     const proto = new Protocol();

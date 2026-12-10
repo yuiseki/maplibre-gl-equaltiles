@@ -1,0 +1,98 @@
+# maplibre-gl-equaltiles
+
+Show [EqualTiles](https://equaltiles.org) in [MapLibre GL JS](https://maplibre.org/).
+
+EqualTiles cuts the globe with the HEALPix grid: every tile at a level has the same area, and the
+tiles are packed into one PMTiles archive per HEALPix base face. MapLibre draws Web Mercator tiles.
+This plugin sits between the two as a `maplibregl.addProtocol` handler: for each Web Mercator tile
+MapLibre asks for, it reads the EqualTiles tiles that overlap it (HTTP range requests into the
+PMTiles archives), decodes them (MLT), moves every vertex from HEALPix face coordinates to
+longitude/latitude to Mercator, clips, and hands MapLibre an ordinary vector tile (MVT).
+Your style works as with any vector source, in the `mercator` and `globe` projections.
+
+No tile server and no preprocessing: it reads the published archives directly.
+
+## Use
+
+```sh
+npm install maplibre-gl-equaltiles maplibre-gl
+```
+
+```js
+import { addProtocol, Map } from "maplibre-gl";
+import { Protocol } from "maplibre-gl-equaltiles";
+
+// The OSM base bundle keeps the "earth" (land) layer only down to HEALPix order 9.
+const protocol = new Protocol({ layerMaxOrder: { earth: 9 } });
+addProtocol("equaltiles", protocol.tile);
+
+new Map({
+  container: "map",
+  style: {
+    version: 8,
+    projection: { type: "globe" },
+    sources: {
+      osm: { type: "vector", url: "equaltiles://https://tiles.equaltiles.org/osm-world-base-mlt" },
+    },
+    layers: [
+      { id: "ocean", type: "background", paint: { "background-color": "#a9cbe0" } },
+      { id: "earth", type: "fill", source: "osm", "source-layer": "earth", paint: { "fill-color": "#f2efe6" } },
+      { id: "roads", type: "line", source: "osm", "source-layer": "roads", paint: { "line-color": "#f6b26b" } },
+    ],
+  },
+});
+```
+
+- `equaltiles://<bundle URL>` returns TileJSON made from the bundle's `index.json`
+  (zoom range, attribution, layer names).
+- `equaltiles://<bundle URL>/{z}/{x}/{y}` returns one Mercator vector tile.
+
+The layers and properties are those of the bundle. For the OSM base bundle: `earth`, `landuse`,
+`water` (polygons and waterway lines), `roads` (`kind`, `kind_detail`, `name`, `ref`, ...), `places`.
+See [`example/style.ts`](example/style.ts) for a full style.
+
+## Options
+
+`new Protocol(options)`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `layerMaxOrder` | `{}` | Deepest HEALPix order that holds each layer. A bundle may stop storing a layer at some order and expect readers to take it from the parent tiles; deeper zooms then read that layer from the coarser tiles. |
+| `orderOffset` | `0` | Shift the HEALPix order used for each zoom. `+1` reads tiles twice as fine (4x as many). |
+| `maxSourceTiles` | `32` | If one Mercator tile would need more EqualTiles tiles than this, return an empty tile. Guards low zooms. |
+| `cacheSize` | `256` | Decoded EqualTiles tiles kept in memory, shared by neighbouring Mercator tiles. |
+| `buffer` | `64` | Clip buffer around each Mercator tile, in tile units (extent 4096). |
+| `scheme` | `"equaltiles"` | The protocol name used in URLs. |
+
+## How a zoom picks a HEALPix order
+
+A HEALPix tile of order k is about sqrt(π/3)/2^k Earth radii wide; a Mercator tile of zoom z is
+2π·cos(lat)/2^z wide. The plugin picks the k that makes them the same size, about z − 2.6 at the
+equator, clamped to the bundle's `minOrder`..`maxOrder`. The tiles that overlap a Mercator tile
+are found by walking HEALPix neighbours from the tile under its centre (usually 4 to 14 tiles).
+
+## Limits
+
+- The TileJSON minimum zoom is `minOrder + 2` (z6 for the OSM base bundle). Below that, one
+  Mercator tile would need hundreds of EqualTiles tiles, so nothing is drawn.
+- The work runs on the main thread, where MapLibre calls protocol handlers.
+- Polygons are cut at EqualTiles tile edges, and those cuts stay in the output. Fills look right;
+  an outline drawn with a `line` layer on polygon edges would show the cuts.
+- Vector bundles only; elevation and raster bundles are not read yet.
+
+## Develop
+
+```sh
+npm install
+npm test             # unit tests (vitest)
+npm run dev          # example at http://127.0.0.1:5180/
+npm run build        # build/ (ES module, UMD, types)
+```
+
+`src/vendor/healpix.ts` is the HEALPix index math from the
+[EqualTiles repository](https://github.com/kenjiyoshidahome2026-bit/equaltiles) (MIT).
+
+## License
+
+MIT. Data shown with this plugin keeps the license of its source; the OSM bundles are
+© OpenStreetMap contributors, ODbL.

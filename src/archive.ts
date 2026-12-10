@@ -35,6 +35,12 @@ export interface ArchiveOptions {
   extent?: number;
   /** Clip buffer in output units. Default 64. */
   buffer?: number;
+  /**
+   * Deepest order that holds each layer, for bundles that stop a layer early. Deeper zooms take
+   * that layer from the coarser tiles. The OSM base bundle has `earth` only up to order 9:
+   * `{ earth: 9 }`. Layers not listed are read at the chosen order.
+   */
+  layerMaxOrder?: Record<string, number>;
   /** Replaces the PMTiles reader, for tests or other storage. */
   readTile?: RawTileReader;
   /** Replaces fetching index.json. */
@@ -57,7 +63,8 @@ export function decodeMlt(bytes: Uint8Array): SourceLayer[] {
 
 export class EqualTilesArchive {
   readonly baseUrl: string;
-  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index">>;
+  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder">>;
+  private readonly layerMaxOrder: Record<string, number>;
   private readonly readTile: RawTileReader;
   private indexPromise: Promise<EqualTilesIndex>;
   private readonly faces = new Map<number, PMTiles>();
@@ -72,6 +79,7 @@ export class EqualTilesArchive {
       extent: options.extent ?? 4096,
       buffer: options.buffer ?? 64,
     };
+    this.layerMaxOrder = options.layerMaxOrder ?? {};
     this.indexPromise = options.index
       ? Promise.resolve(options.index)
       : fetch(`${this.baseUrl}/index.json`).then((r) => {
@@ -121,17 +129,32 @@ export class EqualTilesArchive {
   async mercatorTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
     const { order, tiles } = await this.plan(z, x, y);
     if (tiles.length > this.opts.maxSourceTiles) return new Uint8Array(0);
-    const decoded = await Promise.all(tiles.map((p) => this.sourceTile(order, p)));
+    // Layers capped below the chosen order are read from coarser tiles.
+    const capped = new Map<number, Set<string>>();
+    for (const [name, max] of Object.entries(this.layerMaxOrder)) {
+      if (max >= order) continue;
+      if (!capped.has(max)) capped.set(max, new Set());
+      capped.get(max)!.add(name);
+    }
+    const passes: { order: number; tiles: number[]; keep: (name: string) => boolean }[] = [
+      { order, tiles, keep: (name) => !(this.layerMaxOrder[name] < order) },
+    ];
+    const b = tileBounds(z, x, y);
+    for (const [k, names] of capped) passes.push({ order: k, tiles: coverBounds(k, b), keep: (name) => names.has(name) });
+
+    const decoded = await Promise.all(passes.map((p) => Promise.all(p.tiles.map((t) => this.sourceTile(p.order, t)))));
     signal?.throwIfAborted();
     const layers = new Map<string, MvtFeature[]>();
     const target = { z, x, y, extent: this.opts.extent, buffer: this.opts.buffer };
-    decoded.forEach((src, i) => {
+    passes.forEach((p, pi) => decoded[pi].forEach((src, i) => {
       if (!src) return;
-      for (const [name, feats] of reprojectLayers(src, order, cellOf(order, tiles[i]), target)) {
+      const wanted = src.filter((l) => p.keep(l.name));
+      if (!wanted.length) return;
+      for (const [name, feats] of reprojectLayers(wanted, p.order, cellOf(p.order, p.tiles[i]), target)) {
         const list = layers.get(name);
         if (list) list.push(...feats); else layers.set(name, feats);
       }
-    });
+    }));
     return encodeMvt([...layers].map(([name, features]) => ({ name, extent: this.opts.extent, features })));
   }
 }

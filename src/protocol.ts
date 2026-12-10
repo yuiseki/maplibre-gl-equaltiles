@@ -37,7 +37,7 @@ export class Protocol {
     this.archives.set(archive.baseUrl, archive);
   }
 
-  tile = async (params: RequestParameters, abortController?: AbortController): Promise<{ data: unknown }> => {
+  tile = async (params: RequestParameters, abortController?: AbortController): Promise<{ data: ArrayBuffer | Record<string, unknown> }> => {
     const prefix = `${this.scheme}://`;
     if (!params.url.startsWith(prefix)) throw new Error(`EqualTiles: not a ${prefix} URL: ${params.url}`);
     const rest = params.url.slice(prefix.length);
@@ -45,7 +45,7 @@ export class Protocol {
     if (m) {
       const [, base, z, x, y] = m;
       const data = await this.archive(base).mercatorTile(+z, +x, +y, abortController?.signal);
-      return { data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) };
+      return { data: data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer };
     }
     return { data: await this.tileJson(rest) };
   };
