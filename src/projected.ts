@@ -108,6 +108,14 @@ export function faceToMercator(face: number, x: number, y: number, out: [number,
   return out;
 }
 
+/**
+ * Longest segment, in source units, that is drawn as one straight Mercator segment; longer ones get
+ * points along them in face coordinates. Over a whole tile (4096 units) the projection bends a straight
+ * face line by about 30 units at order 5 (tens of metres per unit); bends grow with the square of the
+ * length, so 256 units keep it near a tenth of a unit.
+ */
+const MAX_SEGMENT = 256;
+
 /** Moves one EqualTiles tile into Mercator. `keep` filters layers by name. */
 export function projectTile(layers: SourceLayer[], order: number, cell: HpxCell, keep?: (name: string) => boolean): ProjectedTile {
   const n = 2 ** order;
@@ -132,25 +140,41 @@ export function projectTile(layers: SourceLayer[], order: number, cell: HpxCell,
         let len = part.length;
         // Rings may repeat the first point at the end; drop it.
         if (mvtType === MVT_POLYGON && len > 1 && part[0].x === part[len - 1].x && part[0].y === part[len - 1].y) len--;
-        const a = new Float32Array(len * 2);
-        let prevX = ax, bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity, area = 0;
+        // Vertices in Mercator, relative to the anchor. A long segment also gets points along it,
+        // straight in face coordinates: the base bundle cuts polygons at tile edges with straight
+        // face lines and leaves long cuts as one segment, with zero-width bridges back along the
+        // same edge; drawn straight in Mercator (or lon/lat) those open into slivers.
+        const out: number[] = [];
+        let prevX = ax, area = 0;
         const invE = 1 / E;
-        for (let i = 0; i < len; i++) {
-          const v = part[i];
-          faceToMercator(face, (ix + v.x * invE) * invN, (iy + v.y * invE) * invN, m);
+        const put = (sx: number, sy: number) => {
+          faceToMercator(face, (ix + sx * invE) * invN, (iy + sy * invE) * invN, m);
           let mx = m[0];
           mx += Math.round(prevX - mx); // keep longitudes continuous (across the antimeridian)
           prevX = mx;
-          const x = (mx - ax) * n, y = (m[1] - ay) * n;
-          a[2 * i] = x; a[2 * i + 1] = y;
-          if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
+          out.push((mx - ax) * n, (m[1] - ay) * n);
+        };
+        const closed = mvtType === MVT_POLYGON;
+        for (let i = 0; i < len; i++) {
+          const v = part[i];
+          put(v.x, v.y);
           if (outer) { const w = part[(i + len - 1) % len]; area += (w.x - v.x) * (v.y + w.y); }
+          if (mvtType === MVT_POINT || (!closed && i === len - 1)) continue;
+          const w = part[(i + 1) % len];
+          const steps = Math.ceil(Math.max(Math.abs(w.x - v.x), Math.abs(w.y - v.y)) / MAX_SEGMENT);
+          for (let s = 1; s < steps; s++) put(v.x + ((w.x - v.x) * s) / steps, v.y + ((w.y - v.y) * s) / steps);
+        }
+        const a = new Float32Array(out);
+        let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+        for (let i = 0; i < a.length; i += 2) {
+          const x = a[i], y = a[i + 1];
+          if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
         }
         if (outer) outer[pi] = area > 0 ? 1 : 0; // counter-clockwise in source (y up) = outer (SPEC.md)
         bbox.set([bx0, by0, bx1, by1], pi * 4);
         if (bx0 < minX) minX = bx0; if (bx1 > maxX) maxX = bx1;
         parts.push(a);
-        vertices += len;
+        vertices += a.length / 2;
       });
       const id = typeof f.id === "bigint" ? (Number.isSafeInteger(Number(f.id)) ? Number(f.id) : undefined) : f.id;
       features.push({ id, type: mvtType as 1 | 2 | 3, parts, bbox, outer, properties: cleanProps(f.properties) });

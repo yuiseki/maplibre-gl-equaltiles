@@ -32,6 +32,14 @@ for (const h of hashes.length ? hashes : ["10/35.681/139.767"]) {
   await page.goto(`${base}#${h}`);
   await page.waitForFunction(() => (window as any).map?.loaded() && (window as any).map?.areTilesLoaded(), null, { timeout: 60000 }).catch(() => errors.push(`timeout waiting for tiles at ${h}`));
   await page.waitForTimeout(500);
+  // EVAL: JavaScript run on the page before the shot, with `map` in scope (to change paint properties
+  // and the like); the shot waits for the map to settle again.
+  if (process.env.EVAL) {
+    const result = await page.evaluate((code) => new Function("map", code)((window as any).map), process.env.EVAL);
+    if (result !== undefined) console.log("EVAL:", typeof result === "string" ? result : JSON.stringify(result));
+    await page.waitForFunction(() => (window as any).map?.loaded() && (window as any).map?.areTilesLoaded(), null, { timeout: 60000 }).catch(() => errors.push(`timeout after EVAL at ${h}`));
+    await page.waitForTimeout(500);
+  }
   const renderer = await page.evaluate(() => {
     const gl = (window as any).map.painter.context.gl as WebGL2RenderingContext;
     const ext = gl.getExtension("WEBGL_debug_renderer_info");
