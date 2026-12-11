@@ -267,6 +267,42 @@ protocol.setOrderOffset(bundle, -0.75);
 map.getSource("osm").setUrl(`equaltiles://${bundle}`);
 ```
 
+## Concentration
+
+Web maps usually select tile detail from the display zoom. EqualTiles lets you vary the source
+order at the same display zoom. This keeps the map scale fixed while changing how much detail
+the reader sees and how many source cells the map loads. We call this choice **concentration**.
+Start with a default that fits your map and let readers adjust it when they need more or less
+detail.
+
+Add a shift `s` to your normal `orderOffset`. If the style expects certain layers to appear at
+specific zooms, evaluate it at `Z + s` too. A layer whose style and data both start at zoom 15
+has zero headroom. A shift of `-1` delays the data to zoom 16, so moving the layer's
+`minzoom` to 16 keeps their original headroom. Rounding to integer orders, bundle limits, and
+the latitude used for each tile can still affect exactly when data appears.
+
+```js
+import { shiftStyleZoom } from "maplibre-gl-equaltiles";
+
+const s = -1;
+protocol.setOrderOffset(bundle, -0.5 + s);
+map.setStyle(shiftStyleZoom(originalStyle, s), { diff: false });
+```
+
+Here a full style reload asks for new tiles as it applies the shifted style. The helper copies
+the input, shifts layer zoom limits and zoom stops in filters, paint, and layout, and preserves
+source settings. It handles zoom-driven `interpolate`, `step`, and legacy zoom functions.
+Keep the original style for subsequent shifts.
+
+Order selection already accounts for latitude. If your app adds a latitude term to the style
+shift, pass `{ sizeShift: s }` to use the reader's shift alone for properties such as
+`line-width`, `text-size`, and `circle-radius`. This keeps the latitude term on content
+availability while leaving display sizes under the reader's control.
+
+The Mercator demo's **Concentration** slider adds a shift to the initial `?orderoffset=`
+(or to the library default when the parameter is absent). At slider zero, the demo starts
+with its usual tiles and style.
+
 ## Loading bundles in turn, nearest the centre first
 
 By default every bundle loads at once, and they share the network and the worker, so the base map
