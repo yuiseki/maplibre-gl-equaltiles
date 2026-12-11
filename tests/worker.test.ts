@@ -50,7 +50,7 @@ describe("WorkerBackend", () => {
 
   it("answers TileJSON through the worker", async () => {
     const p = new Protocol({ workers: 1, createWorker: () => fakeWorker() });
-    expect(await p.tile({ url: `equaltiles://${BASE}` })).toMatchObject({ data: { minzoom: 6, maxzoom: 15 } });
+    expect(await p.tile({ url: `equaltiles://${BASE}` })).toMatchObject({ data: { minzoom: 0, maxzoom: 15 } });
   });
 
   it("passes options to the worker", async () => {

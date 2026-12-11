@@ -102,7 +102,11 @@ new Map({
 |---|---|---|
 | `layerMaxOrder` | `{}` | Deepest HEALPix order that holds each layer. A bundle may stop storing a layer at some order and expect readers to take it from the parent tiles; deeper zooms then read that layer from the coarser tiles. |
 | `orderOffset` | `0` | Shift the HEALPix order used for each zoom. `+1` reads tiles twice as fine (4x as many). |
-| `maxSourceTiles` | `32` | If one Mercator tile would need more EqualTiles tiles than this, return an empty tile. Guards low zooms. |
+| `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty. |
+| `simplify` | `1` | Douglas–Peucker tolerance in output units (extent 4096). Rings smaller than its square are dropped. |
+| `maxSourceTiles` | `32` | Inside the bundle's range: if one Mercator tile would need more EqualTiles tiles than this, return an empty tile. |
+| `maxRequests` | `16` | HTTP range requests in flight per archive. |
+| `cacheVertices` | `8000000` | Vertices kept in the cache of projected tiles (8 bytes each). |
 | `cacheSize` | `256` | Decoded EqualTiles tiles kept in memory, shared by neighbouring Mercator tiles. |
 | `buffer` | `64` | Clip buffer around each Mercator tile, in tile units (extent 4096). |
 | `scheme` | `"equaltiles"` | The protocol name used in URLs. |
@@ -116,14 +120,30 @@ A HEALPix tile of order k is about sqrt(π/3)/2^k Earth radii wide; a Mercator t
 equator, clamped to the bundle's `minOrder`..`maxOrder`. The tiles that overlap a Mercator tile
 are found by walking HEALPix neighbours from the tile under its centre (usually 4 to 14 tiles).
 
+## How tiles are fetched
+
+Requests that arrive together are looked up in the PMTiles directories, sorted by their place in
+the file, and joined into one HTTP range request where they lie close together. A clustered
+PMTiles archive stores tiles in Hilbert order, so all order-4 tiles of a face, or the handful of
+tiles under one Mercator tile, are usually one request. A world view (z1) takes about 36 requests.
+
+Each EqualTiles tile is moved into Mercator once (HEALPix -> lon/lat -> Mercator, kept as Float32
+relative to the tile) and then only scaled and clipped for every Mercator tile and zoom that uses it.
+
+## The `healpix` layer (native mode)
+
+Tiles served by the `healpix` handler carry one extra layer, `healpix`: the part of the tile that
+lies on a base face, one polygon per face (property `face`). The plane outside the 12 faces is not
+the Earth; fill this layer for the ocean, and keep the background for "outside".
+
 ## Limits
 
-- The TileJSON minimum zoom is `minOrder + 2` (z6 for the OSM base bundle). Below that, one
-  Mercator tile would need hundreds of EqualTiles tiles, so nothing is drawn.
 - MapLibre calls protocol handlers on the main thread; the handler only forwards the request to
   a worker, so the main thread stays free while tiles are built.
 - Polygons are cut at EqualTiles tile edges, and those cuts stay in the output. Fills look right;
   an outline drawn with a `line` layer on polygon edges would show the cuts.
+- Overview zooms of the OSM base bundle read every order-4 tile in view: a world view downloads
+  about 10 MB once (with `overview.layers`, unused layers are still downloaded, then dropped).
 - Vector bundles only; elevation and raster bundles are not read yet.
 
 ## Develop

@@ -1,6 +1,6 @@
 // Time to build Mercator tiles once the EqualTiles tiles are cached (CPU only, no network).
 import { EqualTilesArchive } from "../src/archive.ts";
-const a = new EqualTilesArchive("https://tiles.equaltiles.org/osm-world-base-mlt", { layerMaxOrder: { earth: 9 }, maxSourceTiles: 5000, cacheSize: 5000 });
+const a = new EqualTilesArchive("https://tiles.equaltiles.org/osm-world-base-mlt", { layerMaxOrder: { earth: 9 }, maxSourceTiles: 5000, cacheSize: 5000, overview: process.env.OVERVIEW_LAYERS ? { layers: process.env.OVERVIEW_LAYERS.split(",") } : undefined });
 const tiles = process.argv.slice(2).map((s) => s.split("/").map(Number));
 for (const [z, x, y] of tiles.length ? tiles : [[6, 56, 25], [8, 227, 100], [10, 909, 403], [12, 3638, 1612], [14, 14552, 6451], [4, 14, 6], [2, 3, 1], [0, 0, 0]]) {
   await a.mercatorTile(z, x, y);

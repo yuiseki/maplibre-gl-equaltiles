@@ -49,9 +49,87 @@ describe("Protocol.healpix", () => {
     expect(pt.y).toBeCloseTo(((1 - v) * n - y) * 4096, -0.5);
   });
 
-  it("TileJSON zooms are the orders plus 3", async () => {
+  it("TileJSON zooms are the orders plus 3 (from grid z0 with the default overview)", async () => {
     const p = new Protocol({ workers: 0 });
     p.add(archive());
-    expect((await p.healpix({ url: "equaltiles-healpix://https://example.test/b" })).data).toMatchObject({ minzoom: 7, maxzoom: 15, tiles: ["equaltiles-healpix://https://example.test/b/{z}/{x}/{y}"] });
+    expect((await p.healpix({ url: "equaltiles-healpix://https://example.test/b" })).data).toMatchObject({ minzoom: 0, maxzoom: 15, tiles: ["equaltiles-healpix://https://example.test/b/{z}/{x}/{y}"] });
+  });
+});
+
+describe("Protocol.healpix overview", () => {
+  const lon = 139.767, lat = 35.681;
+  const reads: string[] = [];
+  const archive = (opts = {}) => new EqualTilesArchive("https://example.test/b", {
+    index, ...opts,
+    readTile: async (face, o, ix, iy) => {
+      reads.push(`${face}/${o}/${ix}/${iy}`);
+      const c = cellOf(o, lonLatToNest(lon, lat, o));
+      const square = { geometry: { type: "Polygon" as const, coordinates: [[[0, 0], [4096, 0], [4096, 4096], [0, 4096]]] as [number, number][][] }, properties: { kind: "earth" } };
+      const layers = [{ name: "earth", extent: 4096, features: [square] }];
+      if (c.face === face && c.ix === ix && c.iy === iy) {
+        const f = lonLatToXYF(lon, lat), n = 2 ** o;
+        layers.push({ name: "places", extent: 4096, features: [{ geometry: { type: "Point", coordinates: [Math.round((f.x * n - ix) * 4096), Math.round((f.y * n - iy) * 4096)] }, properties: { name: "Tokyo Station" } }] as never });
+      }
+      return encodeTile(layers as never);
+    },
+  });
+
+  it("shrinks the order-4 tiles into an order-2 grid tile, with points in place and land merged", async () => {
+    reads.length = 0;
+    const p = new Protocol({ workers: 0 });
+    p.add(archive());
+    const order = 2, n = 2 ** order, z = order + 3;
+    const [u, v] = lonLatToPlane(lon, lat);
+    const x = Math.floor(u * n), y = Math.floor((1 - v) * n);
+    const { data } = await p.healpix({ url: `equaltiles-healpix://https://example.test/b/${z}/${x}/${y}` });
+    expect(reads).toHaveLength(16);
+    const vt = new VectorTile(new PbfReader(new Uint8Array(data as ArrayBuffer)));
+    const [pt] = vt.layers.places.feature(0).loadGeometry()[0];
+    expect(Math.abs(pt.x - (u * n - x) * 4096)).toBeLessThan(2);
+    expect(Math.abs(pt.y - ((1 - v) * n - y) * 4096)).toBeLessThan(2);
+    // 16 land squares become one feature with 16 rings, each an outer ring.
+    expect(vt.layers.earth.length).toBe(1);
+    const rings = vt.layers.earth.feature(0).loadGeometry();
+    expect(rings).toHaveLength(16);
+    for (const r of rings) expect(r.reduce((s, p0, i) => { const q = r[(i + 1) % r.length]; return s + p0.x * q.y - q.x * p0.y; }, 0)).toBeGreaterThan(0);
+  });
+
+  it("draws the whole strip at grid z0 (one tile, 12 faces)", async () => {
+    reads.length = 0;
+    const p = new Protocol({ workers: 0 });
+    p.add(archive());
+    const { data } = await p.healpix({ url: "equaltiles-healpix://https://example.test/b/0/0/0" });
+    expect(reads).toHaveLength(12 * 256);
+    const vt = new VectorTile(new PbfReader(new Uint8Array(data as ArrayBuffer)));
+    const [u, v] = lonLatToPlane(lon, lat);
+    const [pt] = vt.layers.places.feature(0).loadGeometry()[0];
+    expect(Math.abs(pt.x - (u / 8) * 4096)).toBeLessThan(2);
+    expect(Math.abs(pt.y - ((1 - v) / 8) * 4096)).toBeLessThan(2);
+  });
+
+  it("is empty with overview: false", async () => {
+    const p = new Protocol({ workers: 0, overview: false });
+    p.add(archive({ overview: false }));
+    const { data } = await p.healpix({ url: "equaltiles-healpix://https://example.test/b/5/1/3" });
+    expect((data as ArrayBuffer).byteLength).toBe(0);
+    expect((await p.healpix({ url: "equaltiles-healpix://https://example.test/b" })).data).toMatchObject({ minzoom: 7 });
+  });
+});
+
+describe("healpix layer", () => {
+  it("covers the whole tile on a face, and only the 12 face squares at grid z0", async () => {
+    const p = new Protocol({ workers: 0 });
+    p.add(new EqualTilesArchive("https://example.test/b", { index, readTile: async () => undefined }));
+    const full = await p.healpix({ url: "equaltiles-healpix://https://example.test/b/7/16/16" });
+    const area = (r: { x: number; y: number }[]) => r.reduce((s, p0, i) => { const q = r[(i + 1) % r.length]; return s + p0.x * q.y - q.x * p0.y; }, 0) / 2;
+    const f1 = new VectorTile(new PbfReader(new Uint8Array(full.data as ArrayBuffer))).layers.healpix;
+    expect(f1.length).toBe(1);
+    expect(area(f1.feature(0).loadGeometry()[0])).toBe(4096 * 4096);
+    const z0 = await p.healpix({ url: "equaltiles-healpix://https://example.test/b/0/0/0" });
+    const l0 = new VectorTile(new PbfReader(new Uint8Array(z0.data as ArrayBuffer))).layers.healpix;
+    expect(l0.length).toBe(12);
+    let total = 0;
+    for (let i = 0; i < l0.length; i++) for (const r of l0.feature(i).loadGeometry()) total += area(r);
+    expect(total).toBeCloseTo((12 / 64) * 4096 * 4096, -3);
   });
 });

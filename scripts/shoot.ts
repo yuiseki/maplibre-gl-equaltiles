@@ -20,6 +20,8 @@ await page.addInitScript(() => {
   new PerformanceObserver((l) => { for (const e of l.getEntries()) (window as any).__long.push(e.duration); }).observe({ type: "longtask", buffered: true });
 });
 const errors: string[] = [];
+let netBytes = 0, netCount = 0;
+page.on("requestfinished", async (r) => { if (!r.url().includes(".pmtiles")) return; netCount++; const s = await r.sizes().catch(() => null); if (s) netBytes += s.responseBodySize; });
 page.on("console", async (m) => {
   if (m.type() !== "error" && m.type() !== "warning") return;
   const details = await Promise.all(m.args().map((a) => a.evaluate((v: unknown) => (v instanceof Error ? `${v.name}: ${v.message}\n${v.stack}` : String(v))).catch(() => "?")));
@@ -37,6 +39,7 @@ for (const h of hashes.length ? hashes : ["10/35.681/139.767"]) {
   }).catch(() => "?");
   const long: number[] = await page.evaluate(() => (window as any).__long);
   const loadMs = await page.evaluate(() => performance.now());
+  console.log(`  pmtiles requests so far: ${netCount}, ${(netBytes / 1e6).toFixed(1)} MB`);
   console.log(`  long tasks: ${long.length}, total ${long.reduce((a, b) => a + b, 0).toFixed(0)} ms, max ${Math.max(0, ...long).toFixed(0)} ms; page time ${loadMs.toFixed(0)} ms`);
   const file = `${outDir}/${(process.env.TAG ?? "") + h.replaceAll("/", "_")}.png`;
   await page.screenshot({ path: file });

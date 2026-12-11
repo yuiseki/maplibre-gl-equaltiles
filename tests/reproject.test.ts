@@ -86,3 +86,19 @@ describe("reprojectLayers", () => {
     expect(Math.max(...xs)).toBe(4096 + 64);
   });
 });
+
+import { mergePolygons } from "../src/projected.ts";
+describe("mergePolygons", () => {
+  it("joins polygons with equal properties into one feature and leaves the rest", () => {
+    const sq = (o: number): [number, number][] => [[o, 0], [o + 1, 0], [o + 1, 1], [o, 1]];
+    const out = mergePolygons([
+      { type: 3, geometry: [sq(0)], properties: { kind: "earth" } },
+      { type: 2, geometry: [[[0, 0], [1, 1]]], properties: { kind: "earth" } },
+      { type: 3, geometry: [sq(2)], properties: { kind: "earth" } },
+      { type: 3, geometry: [sq(4)], properties: { kind: "lake" } },
+    ]);
+    expect(out).toHaveLength(3);
+    expect(out[0].geometry).toEqual([sq(0), sq(2)]);
+    expect(out[2].properties).toEqual({ kind: "lake" });
+  });
+});

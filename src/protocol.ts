@@ -32,10 +32,12 @@ export class Protocol {
   readonly scheme: string;
   readonly backend: Backend;
   private local?: LocalBackend;
+  private readonly archiveOptions: Omit<ArchiveOptions, "readTile" | "index">;
 
   constructor(options: ProtocolOptions = {}) {
     const { scheme, workers, createWorker, ...archive } = options;
     this.scheme = scheme ?? "equaltiles";
+    this.archiveOptions = archive;
     const n = workers ?? (createWorker && typeof Worker !== "undefined" ? 1 : 0);
     if (n > 0) {
       if (!createWorker) throw new Error("EqualTiles: workers > 0 needs createWorker");
@@ -84,7 +86,8 @@ export class Protocol {
       data: {
         tilejson: "3.0.0",
         tiles: [`${prefix}${base}/{z}/{x}/{y}`],
-        minzoom: idx.minOrder + GRID_ZOOM_OFFSET,
+        // With overviews the grid goes down to its z0 tile (8 x 8 faces).
+        minzoom: this.archiveOptions.overview === false ? idx.minOrder + GRID_ZOOM_OFFSET : Math.min(idx.minOrder + GRID_ZOOM_OFFSET, this.archiveOptions.overview?.minZoom ?? 0),
         maxzoom: idx.maxOrder + GRID_ZOOM_OFFSET,
         attribution: idx.attribution,
         vector_layers: (idx.layers ?? []).map((id) => ({ id, fields: {} })),
@@ -99,7 +102,7 @@ export class Protocol {
     return {
       tilejson: "3.0.0",
       tiles: [`${this.scheme}://${base}/{z}/{x}/{y}`],
-      minzoom: Math.max(0, idx.minOrder + 2),
+      minzoom: this.archiveOptions.overview === false ? idx.minOrder + 2 : Math.min(idx.minOrder + 2, this.archiveOptions.overview?.minZoom ?? 0),
       maxzoom: idx.maxOrder + 3,
       attribution: idx.attribution,
       vector_layers: (idx.layers ?? []).map((id) => ({ id, fields: {} })),

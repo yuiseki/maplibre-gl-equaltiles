@@ -2,16 +2,17 @@ import { encodeTile } from "@maplibre/mlt";
 import { PbfReader } from "pbf";
 import { VectorTile } from "@mapbox/vector-tile";
 import { describe, expect, it } from "vitest";
-import { EqualTilesArchive, type EqualTilesIndex } from "../src/archive.ts";
+import { EqualTilesArchive, type ArchiveOptions, type EqualTilesIndex } from "../src/archive.ts";
 import { Protocol } from "../src/protocol.ts";
 import { cellOf, lonLatToNest, lonLatToXYF } from "../src/vendor/healpix.ts";
 
 const index: EqualTilesIndex = { minOrder: 4, maxOrder: 12, layers: ["places"], attribution: "test", faces: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((f) => ({ face: f, file: `face${f}.pmtiles` })) };
 
 /** A fake bundle: one place point in every source tile that holds one of the given points. */
-function fakeArchive(points: { lon: number; lat: number; name: string }[], reads: string[] = []) {
+function fakeArchive(points: { lon: number; lat: number; name: string }[], reads: string[] = [], options: ArchiveOptions = {}) {
   return new EqualTilesArchive("https://example.test/b", {
     index,
+    ...options,
     readTile: async (face, order, ix, iy) => {
       reads.push(`${face}/${order}/${ix}/${iy}`);
       const n = 2 ** order;
@@ -64,7 +65,7 @@ describe("Protocol", () => {
     const proto = new Protocol();
     proto.add(fakeArchive([]));
     const { data } = await proto.tile({ url: "equaltiles://https://example.test/b" });
-    expect(data).toMatchObject({ tiles: ["equaltiles://https://example.test/b/{z}/{x}/{y}"], minzoom: 6, maxzoom: 15, attribution: "test", vector_layers: [{ id: "places" }] });
+    expect(data).toMatchObject({ tiles: ["equaltiles://https://example.test/b/{z}/{x}/{y}"], minzoom: 0, maxzoom: 15, attribution: "test", vector_layers: [{ id: "places" }] });
   });
 
   it("puts a place from EqualTiles into the right Mercator tile", async () => {
@@ -95,12 +96,37 @@ describe("Protocol", () => {
     expect(new Set(reads).size).toBe(reads.length);
   });
 
-  it("returns an empty tile when too many source tiles would be needed", async () => {
+  it("builds overview zooms below the bundle's range from its coarsest tiles", async () => {
     const reads: string[] = [];
     const proto = new Protocol();
-    proto.add(fakeArchive([], reads));
+    proto.add(fakeArchive([{ lon: 139.767, lat: 35.681, name: "Tokyo Station" }], reads));
+    // z2 tile 3/1 holds Tokyo; it needs hundreds of order-4 tiles.
+    const { data } = await proto.tile({ url: "equaltiles://https://example.test/b/2/3/1" });
+    expect(reads.length).toBeGreaterThan(100);
+    expect(reads.every((r) => r.split("/")[1] === "4")).toBe(true);
+    const places = decode(data as ArrayBuffer).layers.places;
+    expect(places.length).toBe(1);
+    const [lon, lat] = (places.feature(0).toGeoJSON(3, 1, 2).geometry as { coordinates: number[] }).coordinates;
+    expect(lon).toBeCloseTo(139.767, 0);
+    expect(lat).toBeCloseTo(35.681, 0);
+  });
+
+  it("keeps only overview.layers at overview zooms", async () => {
+    const proto = new Protocol();
+    proto.add(fakeArchive([{ lon: 139.767, lat: 35.681, name: "Tokyo Station" }], [], { overview: { layers: ["earth"] } }));
+    const { data } = await proto.tile({ url: "equaltiles://https://example.test/b/2/3/1" });
+    expect(decode(data as ArrayBuffer).layers.places).toBeUndefined();
+  });
+
+
+  it("with overview: false, zooms below the range are empty and read nothing", async () => {
+    const reads: string[] = [];
+    const proto = new Protocol({ overview: false });
+    proto.add(fakeArchive([], reads, { overview: false }));
     const { data } = await proto.tile({ url: "equaltiles://https://example.test/b/0/0/0" });
     expect((data as ArrayBuffer).byteLength).toBe(0);
     expect(reads).toEqual([]);
+    expect((await proto.tile({ url: "equaltiles://https://example.test/b" })).data).toMatchObject({ minzoom: 6 });
   });
+
 });

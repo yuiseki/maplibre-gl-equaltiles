@@ -11,7 +11,8 @@ setWorkerUrl(workerUrl);
 const params = new URLSearchParams(location.search);
 // ?workers=0 builds tiles on the main thread (for comparison).
 const workers = params.has("workers") ? Number(params.get("workers")) : undefined;
-const protocol = new Protocol({ layerMaxOrder: { earth: 9 }, workers });
+// Below z6 the bundle has no tiles of its own size: build those zooms from order 4, land only.
+const protocol = new Protocol({ layerMaxOrder: { earth: 9 }, overview: { layers: ["earth"] }, workers });
 addProtocol("equaltiles", protocol.tile);
 
 const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";

@@ -7,7 +7,7 @@ import { equalTilesStyle } from "./style.ts";
 
 setWorkerUrl(workerUrl);
 addProjection(healpixCrs("custom:healpix"));
-const protocol = new Protocol();
+const protocol = new Protocol({ overview: { layers: ["earth"] } });
 addProtocol("equaltiles-healpix", protocol.healpix);
 
 const params = new URLSearchParams(location.search);
@@ -17,8 +17,13 @@ const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-b
 // so it gets its own source with maxzoom 12 and MapLibre overzooms it.
 const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`);
 style.projection = { type: "custom:healpix" } as never;
-style.sources.earth = { type: "vector", tiles: [`equaltiles-healpix://${bundle}/{z}/{x}/{y}`], minzoom: 7, maxzoom: 12 };
+style.sources.earth = { type: "vector", tiles: [`equaltiles-healpix://${bundle}/{z}/{x}/{y}`], minzoom: 0, maxzoom: 12 };
 for (const l of style.layers) if (l.id === "earth") (l as { source: string }).source = "earth";
+// Outside the 12 faces the plane is not the Earth: paint the ocean from the "healpix" face layer instead.
+const ocean = style.layers.findIndex((l) => l.id === "ocean");
+style.layers.splice(ocean, 1,
+  { id: "outside", type: "background", paint: { "background-color": "#ffffff" } },
+  { id: "ocean", type: "fill", source: "earth", "source-layer": "healpix", paint: { "fill-color": "#a9cbe0" } });
 
 // Face coordinates run north-east (x) and north-west (y), so north is 45 degrees to the right of "up" in
 // the plane. A bearing of 45 turns the view so north is up.

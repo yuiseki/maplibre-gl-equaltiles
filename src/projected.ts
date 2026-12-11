@@ -4,6 +4,7 @@
  * HEALPix -> lon/lat -> Mercator step runs once per source vertex instead of once per output tile.
  */
 import { clipLine, clipRing, type Pt } from "./clip.js";
+import { simplifyLine, simplifyRing } from "./simplify.js";
 import { MAX_MERCATOR_LAT } from "./mercator.js";
 import { MVT_LINESTRING, MVT_POINT, MVT_POLYGON, type MvtFeature, type PropValue } from "./mvt.js";
 import { xyfToLonLat, type HpxCell } from "./vendor/healpix.js";
@@ -55,6 +56,26 @@ export interface Target {
   extent: number;
   /** Clip buffer around the output tile, in output units. */
   buffer: number;
+  /** Douglas–Peucker tolerance in output units (0 = off). */
+  simplify?: number;
+}
+
+/**
+ * Merges polygon features of a layer that carry exactly the same properties into one multipolygon
+ * feature (ids are dropped). At overview zooms one Mercator tile holds tens of thousands of pieces of
+ * the same land polygon, cut at EqualTiles tile edges; one feature per piece mostly costs headers.
+ */
+export function mergePolygons(features: MvtFeature[]): MvtFeature[] {
+  const out: MvtFeature[] = [];
+  const groups = new Map<string, MvtFeature>();
+  for (const f of features) {
+    if (f.type !== MVT_POLYGON) { out.push(f); continue; }
+    const key = JSON.stringify(Object.entries(f.properties).sort(([a], [b]) => (a < b ? -1 : 1)));
+    const g = groups.get(key);
+    if (g) g.geometry.push(...f.geometry);
+    else { const m = { type: f.type, geometry: [...f.geometry], properties: f.properties }; groups.set(key, m); out.push(m); }
+  }
+  return out;
 }
 
 function cleanProps(props: Record<string, unknown>): Record<string, PropValue> {
@@ -140,6 +161,7 @@ export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, MvtFea
   const N = 2 ** t.z;
   const S = (t.extent * N) / 2 ** pt.order; // output units per relative unit
   const min = -t.buffer, max = t.extent + t.buffer;
+  const tol = t.simplify ?? 0;
   // The tile may need drawing once, or (at the lowest zooms, near the antimeridian) also one world over.
   for (const k of [0, -1, 1]) {
     const A = ((pt.ax + k) * N - t.x) * t.extent;
@@ -163,9 +185,9 @@ export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, MvtFea
           f.parts.forEach((p, i) => {
             if (misses(f.bbox, i)) return;
             const pts = toOutput(p, A, B, S, false);
-            if (inside(f.bbox, i)) { if (pts.length > 1) geometry.push(pts); return; }
-            for (const piece of clipLine(pts, min, max)) {
-              const d = dedupeRounded(piece, false);
+            const pieces = inside(f.bbox, i) ? [pts] : clipLine(pts, min, max).map((piece) => dedupeRounded(piece, false));
+            for (const piece of pieces) {
+              const d = tol > 0 ? simplifyLine(piece, tol) : piece;
               if (d.length > 1) geometry.push(d);
             }
           });
@@ -179,7 +201,9 @@ export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, MvtFea
             if (misses(f.bbox, i)) { if (isOuter) outerKept = false; return; }
             let ring = toOutput(p, A, B, S, true);
             if (!inside(f.bbox, i)) ring = dedupeRounded(clipRing(ring, min, max), true);
-            if (ring.length < 3) { if (isOuter) outerKept = false; return; }
+            if (tol > 0) ring = simplifyRing(ring, tol);
+            // Rings smaller than the tolerance squared are specks at this zoom: drop them (an outer ring takes its holes along).
+            if (ring.length < 3 || (tol > 0 && Math.abs(ringArea(ring)) < tol * tol)) { if (isOuter) outerKept = false; return; }
             if (isOuter) outerKept = true;
             geometry.push(ring.reverse());
           });
@@ -202,4 +226,10 @@ function dedupeRounded(pts: Pt[], closed: boolean): Pt[] {
   }
   if (closed && out.length > 1 && out[0][0] === out[out.length - 1][0] && out[0][1] === out[out.length - 1][1]) out.pop();
   return out;
+}
+
+function ringArea(r: Pt[]): number {
+  let a = 0;
+  for (let i = 0, j = r.length - 1; i < r.length; j = i++) a += r[j][0] * r[i][1] - r[i][0] * r[j][1];
+  return a / 2;
 }
