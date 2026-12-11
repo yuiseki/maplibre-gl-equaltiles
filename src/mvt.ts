@@ -36,33 +36,61 @@ export interface EncodableLayer {
 
 const zig = (n: number) => (n << 1) ^ (n >> 31);
 
-function geometryCommands(f: MvtFeature | FlatMvtFeature): number[] {
-  const out: number[] = [];
+function fillGeometryCommands(f: MvtFeature | FlatMvtFeature, out: number[]): number[] {
+  out.length = 0;
   let x = 0, y = 0;
-  const moveTo = (px: number, py: number) => { out.push(zig(px - x), zig(py - y)); x = px; y = py; };
   if (f.type === MVT_POINT) {
     let count = 0;
-    for (const part of f.geometry) count += part instanceof Int32Array ? part.length >> 1 : part.length;
+    for (let gi = 0; gi < f.geometry.length; gi++) {
+      const part = f.geometry[gi];
+      count += part instanceof Int32Array ? part.length >> 1 : part.length;
+    }
     out.push((count << 3) | 1);
-    for (const part of f.geometry) {
-      if (part instanceof Int32Array) for (let i = 0; i < part.length; i += 2) moveTo(part[i], part[i + 1]);
-      else for (const p of part) moveTo(p[0], p[1]);
+    for (let gi = 0; gi < f.geometry.length; gi++) {
+      const part = f.geometry[gi];
+      if (part instanceof Int32Array) {
+        for (let i = 0; i < part.length; i += 2) {
+          const px = part[i], py = part[i + 1];
+          out.push(zig(px - x), zig(py - y));
+          x = px; y = py;
+        }
+      } else {
+        for (let i = 0; i < part.length; i++) {
+          const px = part[i][0], py = part[i][1];
+          out.push(zig(px - x), zig(py - y));
+          x = px; y = py;
+        }
+      }
     }
     return out;
   }
-  for (const part of f.geometry) {
+  const isPoly = f.type === MVT_POLYGON;
+  for (let gi = 0; gi < f.geometry.length; gi++) {
+    const part = f.geometry[gi];
     out.push((1 << 3) | 1);
     if (part instanceof Int32Array) {
       const n = part.length >> 1;
-      moveTo(part[0], part[1]);
+      const p0x = part[0], p0y = part[1];
+      out.push(zig(p0x - x), zig(p0y - y));
+      x = p0x; y = p0y;
       out.push(((n - 1) << 3) | 2);
-      for (let i = 1; i < n; i++) moveTo(part[2 * i], part[2 * i + 1]);
+      for (let i = 1; i < n; i++) {
+        const px = part[2 * i], py = part[2 * i + 1];
+        out.push(zig(px - x), zig(py - y));
+        x = px; y = py;
+      }
     } else {
-      moveTo(part[0][0], part[0][1]);
+      const p0x = part[0][0], p0y = part[0][1];
+      out.push(zig(p0x - x), zig(p0y - y));
+      x = p0x; y = p0y;
       out.push(((part.length - 1) << 3) | 2);
-      for (let i = 1; i < part.length; i++) moveTo(part[i][0], part[i][1]);
+      for (let i = 1; i < part.length; i++) {
+        const px = part[i][0], py = part[i][1];
+        out.push(zig(px - x), zig(py - y));
+        x = px; y = py;
+      }
     }
-    if (f.type === MVT_POLYGON) out.push((1 << 3) | 7);
+    if (isPoly) out.push((1 << 3) | 7);
   }
   return out;
 }
@@ -76,15 +104,32 @@ function writeValue(v: PropValue, pbf: PbfWriter): void {
   } else pbf.writeDoubleField(3, v);
 }
 
+interface FeatureScratch {
+  id: number | undefined;
+  type: 1 | 2 | 3;
+  tags: number[];
+  geom: number[];
+}
+
+function writeFeature(ctx: FeatureScratch, p: PbfWriter): void {
+  if (ctx.id !== undefined && ctx.id >= 0) p.writeVarintField(1, ctx.id);
+  p.writePackedVarint(2, ctx.tags);
+  p.writeVarintField(3, ctx.type);
+  p.writePackedVarint(4, ctx.geom);
+}
+
 function writeLayer(layer: EncodableLayer, pbf: PbfWriter): void {
   pbf.writeVarintField(15, 2);
   pbf.writeStringField(1, layer.name);
   const keys: string[] = [], keyIdx = new Map<string, number>();
   // Values by type (as `${typeof v}:${v}` would tell them apart, without making that string).
   const values: PropValue[] = [], strIdx = new Map<string, number>(), numIdx = new Map<number, number>(), boolIdx: (number | undefined)[] = [undefined, undefined];
-  const tags: number[] = [];
-  const tagsOf = (props: Record<string, PropValue>): number[] => {
+  const ctx: FeatureScratch = { id: undefined, type: 1, tags: [], geom: [] };
+  const tags = ctx.tags, geom = ctx.geom;
+  for (let fi = 0; fi < layer.features.length; fi++) {
+    const f = layer.features[fi];
     tags.length = 0;
+    const props = f.properties;
     for (const k in props) {
       const v = props[k];
       if (v === null || v === undefined) continue;
@@ -96,25 +141,18 @@ function writeLayer(layer: EncodableLayer, pbf: PbfWriter): void {
       else { const b = v ? 1 : 0; vi = boolIdx[b]; if (vi === undefined) { vi = values.length; values.push(v); boolIdx[b] = vi; } }
       tags.push(ki, vi);
     }
-    return tags;
-  };
-  for (const f of layer.features) {
-    const tags = tagsOf(f.properties);
-    const geom = geometryCommands(f);
-    pbf.writeMessage(2, (_: unknown, p: PbfWriter) => {
-      if (f.id !== undefined && f.id >= 0) p.writeVarintField(1, f.id);
-      p.writePackedVarint(2, tags);
-      p.writeVarintField(3, f.type);
-      p.writePackedVarint(4, geom);
-    }, null);
+    fillGeometryCommands(f, geom);
+    ctx.id = f.id;
+    ctx.type = f.type;
+    pbf.writeMessage(2, writeFeature, ctx);
   }
-  for (const k of keys) pbf.writeStringField(3, k);
-  for (const v of values) pbf.writeMessage(4, (val: PropValue, p: PbfWriter) => writeValue(val, p), v);
+  for (let i = 0; i < keys.length; i++) pbf.writeStringField(3, keys[i]);
+  for (let i = 0; i < values.length; i++) pbf.writeMessage(4, writeValue, values[i]);
   pbf.writeVarintField(5, layer.extent);
 }
 
 export function encodeMvt(layers: EncodableLayer[]): Uint8Array {
   const pbf = new PbfWriter();
-  for (const layer of layers) if (layer.features.length) pbf.writeMessage(3, writeLayer, layer);
+  for (let i = 0; i < layers.length; i++) if (layers[i].features.length) pbf.writeMessage(3, writeLayer, layers[i]);
   return pbf.finish();
 }

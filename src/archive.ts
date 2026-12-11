@@ -226,7 +226,7 @@ export class EqualTilesArchive {
   readonly baseUrl: string;
   private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "layerMinOrder" | "overview" | "bundles" | "dem" | "minZoom" | "priority">>;
   private readonly layerMinOrder: Record<string, number>;
-  private readonly decoded = new Map<string, Promise<SourceLayer[] | null>>();
+  private readonly flipped = new Map<string, Promise<FlippedTile | null>>();
   /** Finished Mercator tiles, least recently used first. */
   private readonly built = new Map<string, Uint8Array>();
   private builtBytes = 0;
@@ -505,12 +505,12 @@ export class EqualTilesArchive {
     const m = 2 ** (finest - z);
     if (m * m > this.opts.floorMaxTiles) return new Uint8Array(0);
     const r = this.opts.wholeFeatures ? 1 : 0, cells: { face: number; a: number; b: number }[] = [];
-    const jobs: Promise<{ a: number; b: number; layers: SourceLayer[] | null }>[] = [];
+    const jobs: Promise<{ a: number; b: number; tile: FlippedTile | null }>[] = [];
     for (let b = -r; b < m + r; b++) for (let a = -r; a < m + r; a++) {
       const t = gridToTile(finest, x * m + a, y * m + b);
       if (!t) continue;
       if (a >= 0 && a < m && b >= 0 && b < m) cells.push({ face: t.face, a, b });
-      jobs.push(this.decodedTile(t.face, t.order, t.ix, t.iy).then((layers) => ({ a, b, layers })));
+      jobs.push(this.flippedTile(t.face, t.order, t.ix, t.iy).then((tile) => ({ a, b, tile })));
     }
     const parts = await Promise.all(jobs);
     signal?.throwIfAborted();
@@ -521,15 +521,15 @@ export class EqualTilesArchive {
     return encodeMvt(layers);
   }
 
-  /** One source tile decoded, cached briefly (neighbouring grid tiles read the same ones). */
-  private decodedTile(face: number, order: number, ix: number, iy: number): Promise<SourceLayer[] | null> {
+  /** One source tile decoded, flipped to y-down, with per-feature bboxes, cached briefly. */
+  private flippedTile(face: number, order: number, ix: number, iy: number): Promise<FlippedTile | null> {
     const key = `${face}/${order}/${ix}/${iy}`;
-    const hit = this.decoded.get(key);
-    if (hit) { this.decoded.delete(key); this.decoded.set(key, hit); return hit; }
-    const p = this.readTile(face, order, ix, iy).then((b) => (b ? decodeVectorTile(b) : null));
-    p.catch(() => this.decoded.delete(key));
-    this.decoded.set(key, p);
-    while (this.decoded.size > 64) this.decoded.delete(this.decoded.keys().next().value!);
+    const hit = this.flipped.get(key);
+    if (hit) { this.flipped.delete(key); this.flipped.set(key, hit); return hit; }
+    const p = this.readTile(face, order, ix, iy).then((b) => (b ? makeFlippedTile(flipLayers(decodeVectorTile(b))) : null));
+    p.catch(() => this.flipped.delete(key));
+    this.flipped.set(key, p);
+    while (this.flipped.size > 64) this.flipped.delete(this.flipped.keys().next().value!);
     return p;
   }
 
@@ -554,11 +554,11 @@ export class EqualTilesArchive {
         layers = raw ? flipLayers(decodeVectorTile(raw)) : [];
       } else {
         // The tile and its neighbours on the same face; what reaches into this tile is kept, clipped.
-        const n = 2 ** t.order, parts: { dx: number; dy: number; layers: SourceLayer[] | null }[] = [];
+        const n = 2 ** t.order, parts: { dx: number; dy: number; tile: FlippedTile | null }[] = [];
         await Promise.all([-1, 0, 1].flatMap((dy) => [-1, 0, 1].map(async (dx) => {
           const ix = t.ix + dx, iy = t.iy + dy;
           if (ix < 0 || iy < 0 || ix >= n || iy >= n) return;
-          parts.push({ dx, dy, layers: await this.decodedTile(t.face, t.order, ix, iy) });
+          parts.push({ dx, dy, tile: await this.flippedTile(t.face, t.order, ix, iy) });
         })));
         signal?.throwIfAborted();
         layers = gatherNeighbours(parts, this.opts.buffer);
@@ -600,29 +600,61 @@ export class EqualTilesArchive {
   }
 }
 
+interface FlippedTile {
+  layers: MvtLayer[];
+  /** Per layer: [x0, y0, x1, y1] bounding box per feature. */
+  bboxes: Float32Array[];
+}
+
+function makeFlippedTile(layers: MvtLayer[]): FlippedTile {
+  const bboxes = layers.map((l) => {
+    const bb = new Float32Array(l.features.length * 4);
+    for (let fi = 0; fi < l.features.length; fi++) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const part of l.features[fi].geometry) {
+        for (let i = 0; i < part.length; i++) {
+          const x = part[i][0], y = part[i][1];
+          if (x < x0) x0 = x;
+          if (x > x1) x1 = x;
+          if (y < y0) y0 = y;
+          if (y > y1) y1 = y;
+        }
+      }
+      const o = fi * 4;
+      bb[o] = x0; bb[o + 1] = y0; bb[o + 2] = x1; bb[o + 3] = y1;
+    }
+    return bb;
+  });
+  return { layers, bboxes };
+}
+
 /**
  * Moves the tiles under a grid tile (cell a, b of an m x m block, b down; -1 and m for neighbours)
  * into its own y-down coordinates and clips them to the tile plus `buffer`. Points are kept only
  * from the cells inside.
  */
-function gatherCells(parts: { a: number; b: number; layers: SourceLayer[] | null }[], m: number, buffer: number): MvtLayer[] {
+function gatherCells(parts: { a: number; b: number; tile: FlippedTile | null }[], m: number, buffer: number): MvtLayer[] {
   const out = new Map<string, MvtLayer>();
   for (const p of parts) {
-    if (!p.layers) continue;
+    if (!p.tile) continue;
     const inside = p.a >= 0 && p.a < m && p.b >= 0 && p.b < m;
-    for (const l of flipLayers(p.layers)) {
+    for (let li = 0; li < p.tile.layers.length; li++) {
+      const l = p.tile.layers[li], bb = p.tile.bboxes[li];
       const E = l.extent, min = -buffer, max = E + buffer;
+      const ox = p.a * E, oy = p.b * E, invM = 1 / m;
+      const srcMinX = min * m - ox, srcMaxX = max * m - ox;
+      const srcMinY = min * m - oy, srcMaxY = max * m - oy;
       let o = out.get(l.name);
       if (!o) { o = { name: l.name, extent: E, features: [] }; out.set(l.name, o); }
-      for (const f of l.features) {
+      for (let fi = 0; fi < l.features.length; fi++) {
+        const f = l.features[fi];
         if (f.type === 1) {
-          if (inside) o.features.push({ ...f, geometry: f.geometry.map((part) => part.map(([x, y]) => [Math.round((x + p.a * E) / m), Math.round((y + p.b * E) / m)] as [number, number])) });
+          if (inside) o.features.push({ ...f, geometry: f.geometry.map((part) => part.map(([x, y]) => [Math.round((x + ox) * invM), Math.round((y + oy) * invM)] as [number, number])) });
           continue;
         }
-        const moved = f.geometry.map((part) => part.map(([x, y]) => [(x + p.a * E) / m, (y + p.b * E) / m] as [number, number]));
-        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
-        for (const part of moved) for (const [x, y] of part) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
-        if (x1 < min || x0 > max || y1 < min || y0 > max) continue;
+        const bo = fi * 4;
+        if (bb[bo + 2] < srcMinX || bb[bo] > srcMaxX || bb[bo + 3] < srcMinY || bb[bo + 1] > srcMaxY) continue;
+        const moved = f.geometry.map((part) => part.map(([x, y]) => [(x + ox) * invM, (y + oy) * invM] as [number, number]));
         const geometry: [number, number][][] = [];
         if (f.type === 2) for (const part of moved) for (const piece of clipLine(part, min, max)) { const d = piece.map(([x, y]) => [Math.round(x), Math.round(y)] as [number, number]); if (d.length > 1) geometry.push(d); }
         else {
@@ -649,22 +681,30 @@ function gatherCells(parts: { a: number; b: number; layers: SourceLayer[] | null
  * Joins a grid tile and its same-face neighbours (dx, dy in face cells, y up) into the grid tile's
  * own y-down coordinates, clipped to the tile plus `buffer`. Points are kept only from the tile itself.
  */
-function gatherNeighbours(parts: { dx: number; dy: number; layers: SourceLayer[] | null }[], buffer: number): MvtLayer[] {
+function gatherNeighbours(parts: { dx: number; dy: number; tile: FlippedTile | null }[], buffer: number): MvtLayer[] {
   const out = new Map<string, MvtLayer>();
   for (const p of parts) {
-    if (!p.layers) continue;
-    for (const l of flipLayers(p.layers)) {
+    if (!p.tile) continue;
+    const isSelf = p.dx === 0 && p.dy === 0;
+    for (let li = 0; li < p.tile.layers.length; li++) {
+      const l = p.tile.layers[li], bb = p.tile.bboxes[li];
       const E = l.extent, ox = p.dx * E, oy = -p.dy * E, min = -buffer, max = E + buffer;
+      const srcMinX = min - ox, srcMaxX = max - ox, srcMinY = min - oy, srcMaxY = max - oy;
       let o = out.get(l.name);
       if (!o) { o = { name: l.name, extent: E, features: [] }; out.set(l.name, o); }
-      for (const f of l.features) {
-        if (f.type === 1) { if (p.dx === 0 && p.dy === 0) o.features.push(f); continue; }
-        const moved = f.geometry.map((part) => part.map(([x, y]) => [x + ox, y + oy] as [number, number]));
-        // Quick reject: nothing within reach of this tile.
-        if (moved.every((part) => part.every(([x, y]) => x < min || x > max || y < min || y > max)) && !(p.dx === 0 && p.dy === 0)) {
-          const xs = moved.flat().map((q) => q[0]), ys = moved.flat().map((q) => q[1]);
-          if (Math.max(...xs) < min || Math.min(...xs) > max || Math.max(...ys) < min || Math.min(...ys) > max) continue;
+      for (let fi = 0; fi < l.features.length; fi++) {
+        const f = l.features[fi];
+        if (f.type === 1) { if (isSelf) o.features.push(f); continue; }
+        const bo = fi * 4;
+        const x0 = bb[bo], y0 = bb[bo + 1], x1 = bb[bo + 2], y1 = bb[bo + 3];
+        // Quick reject without allocating shifted coordinates.
+        if (x1 < srcMinX || x0 > srcMaxX || y1 < srcMinY || y0 > srcMaxY) continue;
+        // Fast path: feature in self tile already completely inside [min, max]^2 needs no shift or clip.
+        if (isSelf && x0 >= min && x1 <= max && y0 >= min && y1 <= max) {
+          o.features.push(f);
+          continue;
         }
+        const moved = f.geometry.map((part) => part.map(([x, y]) => [x + ox, y + oy] as [number, number]));
         const geometry: [number, number][][] = [];
         if (f.type === 2) for (const part of moved) for (const piece of clipLine(part, min, max)) { const d = piece.map(([x, y]) => [Math.round(x), Math.round(y)] as [number, number]); if (d.length > 1) geometry.push(d); }
         else {
