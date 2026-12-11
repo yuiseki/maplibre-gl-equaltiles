@@ -20,6 +20,9 @@ const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-b
 const buildings = buildingsBundle(params);
 const plus = plusBundle(params);
 const dem = demBundle(params);
+// Bundles load in turn: base map, then green areas and names, buildings, elevation. ?order=0 loads
+// them all at once.
+const order = params.get("order") !== "0";
 
 // Below z6 the base bundle has no tiles of its own size: build those zooms from order 4, land only.
 // Each building is stored whole in the tile holding its centroid, so building tiles read their neighbours.
@@ -34,8 +37,9 @@ const protocol = new Protocol({
   bundles: {
     // Buildings exist at order 12 only (z13 on); z12 reads them too, keeping those of at least
     // ?bldarea= square pixels (default 4, about 1000 m² in Tokyo). ?bldminzoom=13 turns that off.
-    ...(buildings ? { [buildings]: { wholeFeatures: true, minZoom: Number(params.get("bldminzoom") ?? 12), floorMinArea: Number(params.get("bldarea") ?? 4) } } : {}),
-    ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, layerMinOrder: { landuse: 6 } } } : {}),
+    ...(buildings ? { [buildings]: { wholeFeatures: true, minZoom: Number(params.get("bldminzoom") ?? 12), floorMinArea: Number(params.get("bldarea") ?? 4), priority: order ? 2 : 0 } } : {}),
+    ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, layerMinOrder: { landuse: 6 }, priority: order ? 1 : 0 } } : {}),
+    ...(dem ? { [dem]: { priority: order ? 3 : 0 } } : {}),
   },
 });
 // ?trace=1 records every tile request (start, end, aborted, bytes) in window.__trace for the benchmark.

@@ -72,6 +72,11 @@ export class Protocol {
   private prefetchTimer?: ReturnType<typeof setTimeout>;
   private readonly prefetchQueue: { base: string; z: number; x: number; y: number }[] = [];
   private readonly prefetchSeen = new Set<string>();
+  /** Tiles started and not yet answered, by bundle priority. */
+  private readonly running = new Map<number, number>();
+  /** Tiles waiting for bundles before them. */
+  private readonly queued: { priority: number; start: () => void }[] = [];
+  private wakeScheduled = false;
 
   constructor(options: ProtocolOptions = {}) {
     const { scheme, workers, createWorker, prefetch, ...archive } = options;
@@ -110,11 +115,16 @@ export class Protocol {
       const [, b, z, x, y] = m, base = trim(b);
       this.active++;
       clearTimeout(this.prefetchTimer);
+      const priority = this.optionsFor(base).priority ?? 0;
+      let started = false;
       try {
+        await this.turnFor(priority, abortController?.signal);
+        started = true;
         const data = await this.backend.tile(base, +z, +x, +y, abortController?.signal);
         this.planPrefetch(base, +z, +x, +y);
         return { data };
       } finally {
+        if (started) { this.running.set(priority, (this.running.get(priority) ?? 1) - 1); this.scheduleWake(); }
         this.active--;
         if (this.active === 0 && this.prefetchQueue.length) {
           clearTimeout(this.prefetchTimer);
@@ -124,6 +134,51 @@ export class Protocol {
     }
     return { data: await this.tileJson(rest) };
   };
+
+  /**
+   * Waits until tiles of bundles with a smaller priority are done, then counts this one as running.
+   * Requests of one turn of the event loop are gathered first, so they start in priority order.
+   */
+  private turnFor(priority: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const entry = {
+        priority,
+        start: () => {
+          signal?.removeEventListener("abort", onAbort);
+          this.running.set(priority, (this.running.get(priority) ?? 0) + 1);
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        const i = this.queued.indexOf(entry);
+        if (i >= 0) this.queued.splice(i, 1);
+        reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        this.scheduleWake();
+      };
+      if (signal?.aborted) { onAbort(); return; }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.queued.push(entry);
+      this.scheduleWake();
+    });
+  }
+
+  private scheduleWake(): void {
+    if (this.wakeScheduled) return;
+    this.wakeScheduled = true;
+    setTimeout(() => { this.wakeScheduled = false; this.wake(); }, 0);
+  }
+
+  /** Starts waiting tiles, smallest priority first, while no smaller priority is still running. */
+  private wake(): void {
+    this.queued.sort((a, b) => a.priority - b.priority);
+    while (this.queued.length) {
+      const p = this.queued[0].priority;
+      let blocked = false;
+      for (const [q, n] of this.running) if (q < p && n > 0) { blocked = true; break; }
+      if (blocked) break;
+      this.queued.shift()!.start();
+    }
+  }
 
   /** Queues the tiles a zoom-out from z/x/y will want, in front of older ones. */
   private planPrefetch(base: string, z: number, x: number, y: number): void {

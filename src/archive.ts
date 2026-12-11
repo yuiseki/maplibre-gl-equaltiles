@@ -97,6 +97,12 @@ export interface ArchiveOptions {
   cacheTileBytes?: number;
   /** Elevation bundles (`kind: "raster-dem"`): size of the Terrarium tiles made, and caches. */
   dem?: DemOptions;
+  /**
+   * Order among bundles, for the protocol: a bundle's tiles start only when no bundle with a smaller
+   * number has tiles waiting or being built (base map 0, then green areas, buildings, elevation).
+   * Bundles with the same number load together. Default 0.
+   */
+  priority?: number;
   /** Options for particular bundles, by bundle URL; they override the options above for that bundle. */
   bundles?: Record<string, Omit<ArchiveOptions, "readTile" | "index" | "bundles">>;
   /** Replaces the PMTiles reader, for tests or other storage. */
@@ -203,7 +209,7 @@ async function readIndex(url: string): Promise<EqualTilesIndex> {
 
 export class EqualTilesArchive {
   readonly baseUrl: string;
-  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "layerMinOrder" | "overview" | "bundles" | "dem" | "minZoom">>;
+  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "layerMinOrder" | "overview" | "bundles" | "dem" | "minZoom" | "priority">>;
   private readonly layerMinOrder: Record<string, number>;
   private readonly decoded = new Map<string, Promise<SourceLayer[] | null>>();
   /** Finished Mercator tiles, least recently used first. */
