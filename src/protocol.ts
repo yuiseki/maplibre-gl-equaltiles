@@ -26,6 +26,18 @@ export interface ProtocolOptions extends Omit<ArchiveOptions, "readTile" | "inde
    * turns it off. Default `{ minZoom: 4, parallel: 16, idleMs: 500 }`.
    */
   prefetch?: { minZoom?: number; parallel?: number; idleMs?: number } | false;
+  /** Workers of their own for elevation bundles, beside `workers` (0: they share them). Default 1. */
+  demWorkers?: number;
+  /**
+   * The screen centre, as [lng, lat] (for example `() => map.getCenter().toArray()`). Waiting tiles
+   * then start nearest the centre first, measured on the ground, across zooms.
+   */
+  center?: () => [number, number] | { lng: number; lat: number };
+  /**
+   * Tiles of one bundle downloading at once; the rest wait, nearest the centre first. Default 8
+   * with `center`, else no limit.
+   */
+  parallelTiles?: number;
 }
 
 /**
@@ -74,12 +86,17 @@ export class Protocol {
   private readonly prefetchSeen = new Set<string>();
   /** Tiles started and not yet answered, by bundle priority. */
   private readonly running = new Map<number, number>();
-  /** Tiles waiting for bundles before them. */
-  private readonly queued: { priority: number; start: () => void }[] = [];
+  /** Tiles waiting for bundles before them, or for a free place. */
+  private readonly queued: { priority: number; z: number; x: number; y: number; seq: number; start: () => void }[] = [];
+  private seq = 0;
+  private readonly center?: ProtocolOptions["center"];
+  private readonly parallelTiles: number;
   private wakeScheduled = false;
 
   constructor(options: ProtocolOptions = {}) {
-    const { scheme, workers, createWorker, prefetch, ...archive } = options;
+    const { scheme, workers, createWorker, prefetch, demWorkers, center, parallelTiles, ...archive } = options;
+    this.center = center;
+    this.parallelTiles = parallelTiles ?? (center ? 8 : Infinity);
     this.scheme = scheme ?? "equaltiles";
     this.prefetchMinZoom = prefetch === false ? false : prefetch?.minZoom ?? 4;
     this.prefetchParallel = prefetch === false ? 0 : Math.max(1, prefetch?.parallel ?? 16);
@@ -88,7 +105,7 @@ export class Protocol {
     const n = workers ?? (createWorker && typeof Worker !== "undefined" ? 1 : 0);
     if (n > 0) {
       if (!createWorker) throw new Error("EqualTiles: workers > 0 needs createWorker");
-      this.backend = new WorkerBackend(createWorker, n, archive);
+      this.backend = new WorkerBackend(createWorker, n, archive, demWorkers ?? 1);
     } else {
       this.local = new LocalBackend(archive);
       this.backend = this.local;
@@ -116,15 +133,22 @@ export class Protocol {
       this.active++;
       clearTimeout(this.prefetchTimer);
       const priority = this.optionsFor(base).priority ?? 0;
-      let started = false;
+      let holding = false;
+      // A tile holds back later bundles until its data is downloaded (not until it is built).
+      const release = () => {
+        if (!holding) return;
+        holding = false;
+        this.running.set(priority, (this.running.get(priority) ?? 1) - 1);
+        this.scheduleWake();
+      };
       try {
-        await this.turnFor(priority, abortController?.signal);
-        started = true;
-        const data = await this.backend.tile(base, +z, +x, +y, abortController?.signal);
+        await this.turnFor(priority, +z, +x, +y, abortController?.signal);
+        holding = true;
+        const data = await this.backend.tile(base, +z, +x, +y, abortController?.signal, release);
         this.planPrefetch(base, +z, +x, +y);
         return { data };
       } finally {
-        if (started) { this.running.set(priority, (this.running.get(priority) ?? 1) - 1); this.scheduleWake(); }
+        release();
         this.active--;
         if (this.active === 0 && this.prefetchQueue.length) {
           clearTimeout(this.prefetchTimer);
@@ -136,13 +160,13 @@ export class Protocol {
   };
 
   /**
-   * Waits until tiles of bundles with a smaller priority are done, then counts this one as running.
+   * Waits until tiles of bundles with a smaller priority have their data, then counts this one as running.
    * Requests of one turn of the event loop are gathered first, so they start in priority order.
    */
-  private turnFor(priority: number, signal?: AbortSignal): Promise<void> {
+  private turnFor(priority: number, z: number, x: number, y: number, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
       const entry = {
-        priority,
+        priority, z, x, y, seq: this.seq++,
         start: () => {
           signal?.removeEventListener("abort", onAbort);
           this.running.set(priority, (this.running.get(priority) ?? 0) + 1);
@@ -168,16 +192,27 @@ export class Protocol {
     setTimeout(() => { this.wakeScheduled = false; this.wake(); }, 0);
   }
 
-  /** Starts waiting tiles, smallest priority first, while no smaller priority is still running. */
+  /**
+   * Starts waiting tiles: smallest priority first, and only while no smaller priority is still
+   * downloading; within a priority, nearest the screen centre first (else in the order asked), up to
+   * `parallelTiles` at once.
+   */
   private wake(): void {
-    this.queued.sort((a, b) => a.priority - b.priority);
+    const c = this.center?.();
+    const [lng, lat] = !c ? [0, 0] : Array.isArray(c) ? c : [c.lng, c.lat];
+    const rank = new Map<object, number>();
+    for (const e of this.queued) rank.set(e, c ? groundDistance(e.z, e.x, e.y, lng, lat) : e.seq);
+    this.queued.sort((a, b) => a.priority - b.priority || rank.get(a)! - rank.get(b)! || a.seq - b.seq);
+    const skipped: typeof this.queued = [];
     while (this.queued.length) {
-      const p = this.queued[0].priority;
+      const e = this.queued.shift()!, p = e.priority;
       let blocked = false;
       for (const [q, n] of this.running) if (q < p && n > 0) { blocked = true; break; }
-      if (blocked) break;
-      this.queued.shift()!.start();
+      if (blocked) { skipped.push(e, ...this.queued); this.queued.length = 0; break; }
+      if ((this.running.get(p) ?? 0) >= this.parallelTiles) { skipped.push(e); continue; }
+      e.start();
     }
+    this.queued.push(...skipped);
   }
 
   /** Queues the tiles a zoom-out from z/x/y will want, in front of older ones. */
@@ -267,4 +302,14 @@ export class Protocol {
 /** TileJSON minzoom: the overview's, or else the first zoom the bundle draws by itself. */
 function minZoomOf(overview: ReturnType<typeof resolveOverview>, own: number): number {
   return overview ? Math.min(own, overview.minZoom) : own;
+}
+
+/** Distance on the ground from (lng, lat) to the middle of Mercator tile z/x/y, in degrees of latitude. */
+function groundDistance(z: number, x: number, y: number, lng: number, lat: number): number {
+  const n = 2 ** z;
+  const tLng = ((x + 0.5) / n) * 360 - 180;
+  const tLat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 0.5)) / n))) * 180) / Math.PI;
+  let dLng = Math.abs(tLng - lng) % 360;
+  if (dLng > 180) dLng = 360 - dLng;
+  return Math.hypot(dLng * Math.cos((((tLat + lat) / 2) * Math.PI) / 180), tLat - lat);
 }

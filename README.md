@@ -106,7 +106,10 @@ new Map({
 | `wholeFeatures` | `false` | The bundle keeps each feature whole in the tile that holds its centroid, so features reach into neighbouring tiles. Each output tile then also reads the neighbours and clips what reaches in. Set it for the building bundles. |
 | `layerMinOrder` | `{}` | Shallowest order that holds each layer. Coarser zooms read the layer from that order, merged, keeping polygons of at least `floorMinArea` square pixels (default 36), and skip it past `floorMaxTiles` tiles (default 64). |
 | `minZoom` | unset | Draw a bundle without an overview from this Mercator zoom on, below its own range too (for the building bundles, `12` instead of 13). Those zooms read the coarsest order, at most `floorMaxTiles` tiles, and keep polygons of at least `floorMinArea` square pixels, unmerged. |
-| `priority` | `0` | Order among bundles (set it per bundle in `bundles`): a bundle's tiles start only when no bundle with a smaller number has tiles waiting or being built. See "Loading bundles in turn". |
+| `priority` | `0` | Order among bundles (set it per bundle in `bundles`): a bundle's tiles start only when no bundle with a smaller number has tiles waiting or downloading. See "Loading bundles in turn". |
+| `center` | unset | The screen centre, `() => map.getCenter().toArray()`: waiting tiles then start nearest the centre first, by distance on the ground across zooms. |
+| `parallelTiles` | `8` with `center`, else no limit | Tiles of one bundle downloading at once; the rest wait, nearest the centre first. |
+| `demWorkers` | `1` | Workers of their own for elevation bundles, beside `workers` (`0`: they share them). |
 | `prefetch` | `{ minZoom: 4, parallel: 16, idleMs: 500 }` | See "Prefetching for zoom-outs". `false` turns it off. |
 | `cacheTileBytes` | `67108864` | Bytes of finished Mercator tiles kept. |
 | `bundles` | `{}` | Options for one bundle, by its URL, over the options above: `{ "https://…/osm-world-buildings": { wholeFeatures: true } }`. |
@@ -219,21 +222,36 @@ A HEALPix tile of order k is about sqrt(π/3)/2^k Earth radii wide; a Mercator t
 equator, clamped to the bundle's `minOrder`..`maxOrder`. The tiles that overlap a Mercator tile
 are found by walking HEALPix neighbours from the tile under its centre (usually 4 to 14 tiles).
 
-## Loading bundles in turn
+## Loading bundles in turn, nearest the centre first
 
 By default every bundle loads at once, and they share the network and the worker, so the base map
-appears no sooner than the buildings or the elevation. Give bundles a `priority` to load them in
-turn; the example uses base map 0, green areas and names 1, buildings 2, elevation 3
-(`?order=0` loads them all at once):
+appears no sooner than the buildings or the elevation, and coarse tiles far away (cheap to build)
+are often done before the ones in the middle of the screen. Two options change that:
+
+- `priority` per bundle: a bundle's tiles start only when no bundle with a smaller number has
+  tiles waiting or downloading. A tile stops holding the next bundles back once its data is in,
+  while it is still being built (elevation tiles: once built). The example uses base map 0, green
+  areas and names 1, buildings 2, elevation 3 (`?order=0` loads them all at once).
+- `center` and `parallelTiles`: at most `parallelTiles` tiles of a bundle download at once, the
+  others wait in order of their distance on the ground from the screen centre, across zooms (a
+  tilted view asks for near z13 tiles and far z6 tiles together). The example passes the map's
+  centre and takes `?parallel=<n>`.
 
 ```ts
-new Protocol({ bundles: { [plus]: { priority: 1 }, [buildings]: { priority: 2 }, [dem]: { priority: 3 } } });
+new Protocol({
+  center: () => map.getCenter().toArray(),
+  bundles: { [plus]: { priority: 1 }, [buildings]: { priority: 2 }, [dem]: { priority: 3 } },
+});
 ```
 
-Measured on first load (headless Chromium, 4 CPUs): with the order, the base map of a tilted z15
-view of Tokyo is complete at 1.7 s instead of 4.9 s, and that of a tilted 3D view of Mt Fuji at
-3.9 s instead of 16 s. Everything together takes 15-25 % longer (6.3 s instead of 5.4 s, 25 s
-instead of 20 s), as one bundle no longer fills the gaps of another.
+Elevation tiles are built in a worker of their own (`demWorkers`), so they do not wait behind map
+tiles for the CPU.
+
+Measured on a first load of a tilted 3D view of Mt Fuji (headless Chromium, 4 CPUs): the elevation
+tile in the middle of the screen is done at 3.9 s with 8 tiles at once (5.3 s with no limit, 12 s
+before the elevation worker and the centre order), while far tiles come last; the base map tiles
+near the centre at 1.6-3.0 s and the far z6 one last. With 4 at once the elevation took 13 s.
+Everything together takes longer than with no order at all; the point is what is in the middle.
 
 ## Prefetching for zoom-outs
 

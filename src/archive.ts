@@ -99,7 +99,7 @@ export interface ArchiveOptions {
   dem?: DemOptions;
   /**
    * Order among bundles, for the protocol: a bundle's tiles start only when no bundle with a smaller
-   * number has tiles waiting or being built (base map 0, then green areas, buildings, elevation).
+   * number has tiles waiting or downloading (base map 0, then green areas, buildings, elevation).
    * Bundles with the same number load together. Default 0.
    */
   priority?: number;
@@ -216,7 +216,9 @@ export class EqualTilesArchive {
   private readonly built = new Map<string, Uint8Array>();
   private builtBytes = 0;
   /** Mercator tiles being built; aborted only when every caller that can abort has. */
-  private readonly building = new Map<string, { promise: Promise<Uint8Array>; ac: AbortController; waiters: number; pinned: boolean }>();
+  private readonly building = new Map<string, { promise: Promise<Uint8Array>; fetched: Promise<void>; ac: AbortController; waiters: number; pinned: boolean }>();
+  /** Source tiles being read (not yet decoded), by projectedTile key. */
+  private readonly reading = new Map<string, Promise<unknown>>();
   private overview: { minZoom: number; layers?: string[] } | false;
   private readonly overviewOption: ArchiveOptions["overview"];
   private readonly minZoom?: number;
@@ -292,7 +294,11 @@ export class EqualTilesArchive {
     if (hit) { this.cache.delete(key); this.cache.set(key, hit); return hit; }
     const c = cellOf(order, npix);
     const keep = layers ? (name: string) => layers.includes(name) : undefined;
-    const p = this.readTile(c.face, order, c.ix, c.iy).then((b) => (b ? projectTile(decodeVectorTile(b), order, c, keep) : null));
+    const read = this.readTile(c.face, order, c.ix, c.iy);
+    this.reading.set(key, read);
+    const unread = () => { if (this.reading.get(key) === read) this.reading.delete(key); };
+    read.then(unread, unread);
+    const p = read.then((b) => (b ? projectTile(decodeVectorTile(b), order, c, keep) : null));
     this.cache.set(key, p);
     p.then((pt) => {
       if (this.cache.get(key) !== p || !pt) return;
@@ -302,6 +308,11 @@ export class EqualTilesArchive {
     }, () => this.drop(key));
     this.evict();
     return p;
+  }
+
+  /** Settles when the source tile of projectedTile(order, npix, layers) has been read. */
+  private readDone(order: number, npix: number, layers?: string[]): Promise<unknown> {
+    return this.reading.get(`${order}/${npix}${layers ? "/" + layers.join(",") : ""}`)?.catch(() => {}) ?? Promise.resolve();
   }
 
   private drop(key: string): void {
@@ -329,20 +340,28 @@ export class EqualTilesArchive {
    * and a request for a tile already being built waits for that build. A build stops when all its
    * callers have aborted; a caller without a signal (a prefetch) keeps it going.
    */
-  async mercatorTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
+  /**
+   * Mercator tile z/x/y as MVT. `onFetched` is called once its source tiles have been read (before
+   * they are decoded and drawn), so a caller can let other downloads start.
+   */
+  async mercatorTile(z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<Uint8Array> {
     const key = `${z}/${x}/${y}`;
     const hit = this.built.get(key);
-    if (hit) { this.built.delete(key); this.built.set(key, hit); return hit; }
+    if (hit) { this.built.delete(key); this.built.set(key, hit); onFetched?.(); return hit; }
     let job = this.building.get(key);
     if (!job) {
       const ac = new AbortController();
-      const promise = this.buildMercatorTile(z, x, y, ac.signal).then((bytes) => { this.keep(key, bytes); return bytes; });
-      job = { promise, ac, waiters: 0, pinned: false };
+      let markFetched!: () => void;
+      const fetched = new Promise<void>((r) => { markFetched = r; });
+      const promise = this.buildMercatorTile(z, x, y, ac.signal, markFetched).then((bytes) => { this.keep(key, bytes); return bytes; });
+      promise.then(markFetched, markFetched);
+      job = { promise, fetched, ac, waiters: 0, pinned: false };
       this.building.set(key, job);
       const done = () => { if (this.building.get(key) === job) this.building.delete(key); };
       promise.then(done, done);
     }
     const j = job;
+    if (onFetched) void j.fetched.then(onFetched);
     if (!signal) { j.pinned = true; return j.promise; }
     signal.throwIfAborted();
     j.waiters++;
@@ -372,7 +391,7 @@ export class EqualTilesArchive {
     }
   }
 
-  private async buildMercatorTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
+  private async buildMercatorTile(z: number, x: number, y: number, signal?: AbortSignal, fetched?: () => void): Promise<Uint8Array> {
     const { order, tiles } = await this.plan(z, x, y);
     const idx = await this.index();
     this.overview = resolveOverview(this.overviewOption, idx.minOrder);
@@ -411,7 +430,9 @@ export class EqualTilesArchive {
       for (const n of names) floorNames.add(n);
     }
 
-    const projected = await Promise.all(passes.map((p) => Promise.all(p.tiles.map((t) => this.projectedTile(p.order, t, p.layers)))));
+    const pending = passes.map((p) => Promise.all(p.tiles.map((t) => this.projectedTile(p.order, t, p.layers))));
+    if (fetched) void Promise.all(passes.flatMap((p) => p.tiles.map((t) => this.readDone(p.order, t, p.layers)))).then(fetched);
+    const projected = await Promise.all(pending);
     signal?.throwIfAborted();
     const layers = new Map<string, MvtFeature[]>();
     const target = { z, x, y, extent: this.opts.extent, buffer: this.opts.buffer, simplify: this.opts.simplify };

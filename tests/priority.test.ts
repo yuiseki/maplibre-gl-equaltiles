@@ -91,3 +91,64 @@ describe("bundle priority", () => {
     await Promise.all(reqs);
   });
 });
+
+describe("bundle priority and reads", () => {
+  it("lets the next bundle start once the earlier one has read its data, while it still builds", async () => {
+    const started: string[] = [];
+    const fetched = new Map<string, () => void>(), done = new Map<string, () => void>();
+    const backend: Backend = {
+      tile: (base, z, x, y, _signal, onFetched) => {
+        const key = `${base.split("/").pop()} ${z}/${x}/${y}`;
+        started.push(key);
+        fetched.set(key, () => onFetched?.());
+        return new Promise((res) => done.set(key, () => res(new ArrayBuffer(0))));
+      },
+      prefetch: async () => {}, healpixTile: async () => new ArrayBuffer(0), index: async () => index,
+    };
+    const p = new Protocol({ workers: 0, prefetch: false, bundles: { "https://example.test/plus": { priority: 1 } } });
+    (p as unknown as { backend: Backend }).backend = backend;
+    const reqs = [p.tile(url("base", "10/1/1")), p.tile(url("plus", "10/1/1"))];
+    await turn();
+    expect(started).toEqual(["base 10/1/1"]);
+    fetched.get("base 10/1/1")!();
+    await turn();
+    expect(started).toEqual(["base 10/1/1", "plus 10/1/1"]);
+    // Finishing after the reads changes nothing more.
+    done.get("base 10/1/1")!(); fetched.get("plus 10/1/1")!(); done.get("plus 10/1/1")!();
+    await Promise.all(reqs);
+  });
+});
+
+describe("nearest the screen centre first", () => {
+  it("starts at most parallelTiles tiles of a bundle at once, nearest the centre first", async () => {
+    const f = fakeBackend();
+    const p = new Protocol({ workers: 0, prefetch: false, parallelTiles: 2, center: () => [139.767, 35.681] });
+    (p as unknown as { backend: Backend }).backend = f.backend;
+    // z10 tiles around Tokyo Station (909/403), asked far ones first.
+    const reqs = ["10/905/403", "10/913/403", "10/909/406", "10/909/403", "10/910/403"].map((t) => p.tile(url("base", t)));
+    await turn();
+    expect(f.started).toEqual(["base 10/909/403", "base 10/910/403"]);
+    f.pending.get("base 10/909/403")!();
+    await turn();
+    expect(f.started.at(-1)).toBe("base 10/909/406");
+    for (const k of ["base 10/910/403", "base 10/909/406"]) f.pending.get(k)!();
+    await turn();
+    expect(f.started.slice(3).sort()).toEqual(["base 10/905/403", "base 10/913/403"]);
+    for (const done of f.pending.values()) done();
+    await Promise.all(reqs);
+  });
+
+  it("compares tiles of different zooms by distance on the ground", async () => {
+    const f = fakeBackend();
+    const p = new Protocol({ workers: 0, prefetch: false, parallelTiles: 1, center: () => [139.767, 35.681] });
+    (p as unknown as { backend: Backend }).backend = f.backend;
+    // A z6 tile far away and a z12 tile at the centre: the z12 one first.
+    const reqs = [p.tile(url("base", "6/50/20")), p.tile(url("base", "12/3638/1612"))];
+    await turn();
+    expect(f.started).toEqual(["base 12/3638/1612"]);
+    f.pending.get("base 12/3638/1612")!();
+    await turn();
+    f.pending.get("base 6/50/20")!();
+    await Promise.all(reqs);
+  });
+});

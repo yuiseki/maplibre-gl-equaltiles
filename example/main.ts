@@ -26,7 +26,11 @@ const order = params.get("order") !== "0";
 
 // Below z6 the base bundle has no tiles of its own size: build those zooms from order 4, land only.
 // Each building is stored whole in the tile holding its centroid, so building tiles read their neighbours.
+// Tiles start nearest the screen centre first, ?parallel= at a time per bundle (default 8).
+let mapForCenter: MaplibreMap | undefined;
 const protocol = new Protocol({
+  center: () => (mapForCenter ? mapForCenter.getCenter().toArray() as [number, number] : [0, 0]),
+  ...(params.has("parallel") ? { parallelTiles: Number(params.get("parallel")) } : {}),
   layerMaxOrder: { earth: 9 },
   overview: { layers: ["earth"] },
   workers,
@@ -74,6 +78,7 @@ const map = new MaplibreMap({
   maxPitch: 85,
   hash: true,
 });
+mapForCenter = map;
 map.addControl(new NavigationControl());
 map.addControl(new GlobeControl());
 if (dem) map.addControl(new TerrainControl({ source: "dem-terrain", exaggeration: 1 }));

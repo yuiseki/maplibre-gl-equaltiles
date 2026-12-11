@@ -3,8 +3,11 @@ import { EqualTilesArchive, type ArchiveOptions, type EqualTilesIndex } from "./
 import { DemArchive } from "./dem.js";
 
 export interface Backend {
-  /** One Mercator vector tile (MVT bytes, possibly empty). */
-  tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer>;
+  /**
+   * One Mercator tile (MVT bytes, possibly empty; PNG for elevation). `onFetched` is called when its
+   * data has been downloaded, before it is built (elevation: when it is done).
+   */
+  tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<ArrayBuffer>;
   /** One grid tile of the HEALPix CRS (MVT bytes, possibly empty). */
   healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer>;
   /** The bundle's index.json. */
@@ -43,9 +46,10 @@ export class LocalBackend implements Backend {
     this.archives.set(archive.baseUrl, archive);
   }
 
-  async tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+  async tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<ArrayBuffer> {
     const dem = await this.dem(base);
-    const b = dem ? await dem.mercatorTile(z, x, y, signal) : await this.archive(base).mercatorTile(z, x, y, signal);
+    const b = dem ? await dem.mercatorTile(z, x, y, signal) : await this.archive(base).mercatorTile(z, x, y, signal, onFetched);
+    if (dem) onFetched?.();
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   }
 
@@ -73,6 +77,7 @@ export type WorkerRequest =
   | { type: "cancel"; id: number };
 
 export type WorkerResponse =
+  | { id: number; fetched: true }
   | { id: number; ok: true; data: ArrayBuffer | EqualTilesIndex }
   | { id: number; ok: false; error: string; aborted?: boolean };
 
@@ -89,8 +94,11 @@ export function createWorkerHandler(
     const ac = new AbortController();
     running.set(msg.id, ac);
     try {
-      if (msg.type === "tile" || msg.type === "healpixTile") {
-        const data = await backend[msg.type](msg.base, msg.z, msg.x, msg.y, ac.signal);
+      if (msg.type === "tile") {
+        const data = await backend.tile(msg.base, msg.z, msg.x, msg.y, ac.signal, () => post({ id: msg.id, fetched: true }));
+        post({ id: msg.id, ok: true, data }, [data]);
+      } else if (msg.type === "healpixTile") {
+        const data = await backend.healpixTile(msg.base, msg.z, msg.x, msg.y, ac.signal);
         post({ id: msg.id, ok: true, data }, [data]);
       } else if (msg.type === "prefetch") {
         await backend.prefetch(msg.base, msg.z!, msg.x!, msg.y!);
@@ -120,22 +128,49 @@ export interface WorkerLike {
  */
 export class WorkerBackend implements Backend {
   private readonly workers: WorkerLike[];
+  /** How many of `workers` build map tiles; elevation workers follow them, made when first needed. */
+  private readonly mapWorkers: number;
+  private demPool?: number[];
   private nextId = 1;
-  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; onFetched?: () => void }>();
+  private readonly indexes = new Map<string, Promise<EqualTilesIndex>>();
 
-  constructor(createWorker: () => WorkerLike, count: number, options: Omit<ArchiveOptions, "readTile" | "index">) {
-    this.workers = Array.from({ length: Math.max(1, count) }, () => {
-      const w = createWorker();
-      w.onmessage = (ev) => {
-        const r = ev.data, p = this.pending.get(r.id);
-        if (!p) return;
-        this.pending.delete(r.id);
-        if (r.ok) p.resolve(r.data);
-        else { const e = new Error(r.error); if (r.aborted) e.name = "AbortError"; p.reject(e); }
-      };
-      w.postMessage({ type: "init", options });
-      return w;
-    });
+  /**
+   * `demWorkers` workers of their own build the tiles of elevation bundles, beside the map's
+   * (0: elevation shares the map's workers).
+   */
+  constructor(
+    private readonly createWorker: () => WorkerLike,
+    count: number,
+    private readonly options: Omit<ArchiveOptions, "readTile" | "index">,
+    private readonly demWorkers = 1,
+  ) {
+    this.mapWorkers = Math.max(1, count);
+    this.workers = Array.from({ length: this.mapWorkers }, () => this.spawn());
+  }
+
+  private spawn(): WorkerLike {
+    const w = this.createWorker();
+    w.onmessage = (ev) => {
+      const r = ev.data, p = this.pending.get(r.id);
+      if (!p) return;
+      if ("fetched" in r) { p.onFetched?.(); return; }
+      this.pending.delete(r.id);
+      if (r.ok) p.resolve(r.data);
+      else { const e = new Error(r.error); if (r.aborted) e.name = "AbortError"; p.reject(e); }
+    };
+    w.postMessage({ type: "init", options: this.options });
+    return w;
+  }
+
+  /** Worker for a tile of `base`: one of the elevation workers for an elevation bundle. */
+  private async route(base: string, z: number, x: number, y: number): Promise<number> {
+    if (this.demWorkers > 0 && (await this.index(base)).kind === "raster-dem") {
+      this.demPool ??= Array.from({ length: this.demWorkers }, () => { this.workers.push(this.spawn()); return this.workers.length - 1; });
+      const s = Math.max(0, z - 3), h = ((x >> (z - s)) * 73856093) ^ ((y >> (z - s)) * 19349663) ^ (s * 83492791);
+      return this.demPool[Math.abs(h) % this.demPool.length];
+    }
+    return this.workerFor(z, x, y, base);
   }
 
   private readonly bundleIndex = new Map<string, number>();
@@ -149,13 +184,13 @@ export class WorkerBackend implements Backend {
     let b = this.bundleIndex.get(base);
     if (b === undefined) { b = this.bundleIndex.size; this.bundleIndex.set(base, b); }
     const s = Math.max(0, z - 3), h = ((x >> (z - s)) * 73856093) ^ ((y >> (z - s)) * 19349663) ^ (s * 83492791);
-    return (Math.abs(h) + b) % this.workers.length;
+    return (Math.abs(h) + b) % this.mapWorkers;
   }
 
-  private send<T>(w: number, msg: WorkerRequest & { id: number }, signal?: AbortSignal): Promise<T> {
+  private send<T>(w: number, msg: WorkerRequest & { id: number }, signal?: AbortSignal, onFetched?: () => void): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       if (signal?.aborted) { reject(Object.assign(new Error("aborted"), { name: "AbortError" })); return; }
-      this.pending.set(msg.id, { resolve: resolve as (v: unknown) => void, reject });
+      this.pending.set(msg.id, { resolve: resolve as (v: unknown) => void, reject, onFetched });
       signal?.addEventListener("abort", () => {
         // Settle now: MapLibre has moved on, whatever the worker still sends is dropped.
         if (!this.pending.delete(msg.id)) return;
@@ -166,8 +201,8 @@ export class WorkerBackend implements Backend {
     });
   }
 
-  tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
-    return this.send(this.workerFor(z, x, y, base), { type: "tile", id: this.nextId++, base, z, x, y }, signal);
+  async tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<ArrayBuffer> {
+    return this.send(await this.route(base, z, x, y), { type: "tile", id: this.nextId++, base, z, x, y }, signal, onFetched);
   }
 
   healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
@@ -175,11 +210,17 @@ export class WorkerBackend implements Backend {
   }
 
   async prefetch(base: string, z: number, x: number, y: number): Promise<void> {
-    await this.send(this.workerFor(z, x, y, base), { type: "prefetch", id: this.nextId++, base, z, x, y });
+    await this.send(await this.route(base, z, x, y), { type: "prefetch", id: this.nextId++, base, z, x, y });
   }
 
   index(base: string): Promise<EqualTilesIndex> {
-    return this.send(0, { type: "index", id: this.nextId++, base });
+    let p = this.indexes.get(base);
+    if (!p) {
+      p = this.send<EqualTilesIndex>(0, { type: "index", id: this.nextId++, base });
+      p.catch(() => this.indexes.delete(base));
+      this.indexes.set(base, p);
+    }
+    return p;
   }
 
   terminate(): void {

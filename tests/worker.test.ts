@@ -113,3 +113,48 @@ describe("WorkerBackend prefetch", () => {
     expect(reads).toBe(after);
   });
 });
+
+describe("reads done before the tile (onFetched)", () => {
+  it("is called when the source tiles are read, before the tile is built, also through a worker", async () => {
+    let open!: () => void;
+    const gate = new Promise<void>((r) => { open = r; });
+    const events: string[] = [];
+    const wb = new WorkerBackend(() => fakeWorker(gate), 1, {});
+    const p = wb.tile(BASE, 12, 3638, 1612, undefined, () => events.push("fetched")).then(() => events.push("tile"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual([]);
+    open();
+    await p;
+    expect(events).toEqual(["fetched", "tile"]);
+  });
+
+  it("is called for a tile already built", async () => {
+    const a = archive();
+    await a.mercatorTile(12, 3638, 1612);
+    let fetched = false;
+    await a.mercatorTile(12, 3638, 1612, undefined, () => { fetched = true; });
+    expect(fetched).toBe(true);
+  });
+});
+
+describe("a worker of its own for elevation", () => {
+  it("sends the tiles of an elevation bundle to another worker than the map's", async () => {
+    const logs: WorkerRequest[][] = [];
+    const make = () => {
+      const log: WorkerRequest[] = [];
+      logs.push(log);
+      const w: WorkerLike = { onmessage: null, terminate: () => {}, postMessage: (msg) => {
+        log.push(msg);
+        if (msg.type === "init" || msg.type === "cancel") return;
+        const data = msg.type === "index" ? { ...index, kind: msg.base.endsWith("dem") ? "raster-dem" : undefined } : new ArrayBuffer(0);
+        setTimeout(() => w.onmessage?.({ data: { id: msg.id, ok: true, data } as WorkerResponse }), 0);
+      } };
+      return w;
+    };
+    const wb = new WorkerBackend(make, 1, {}, 1);
+    await wb.tile("https://example.test/dem", 10, 909, 403);
+    await wb.tile(BASE, 10, 909, 403);
+    const tilesIn = logs.map((l) => l.filter((m) => m.type === "tile").map((m) => (m as { base: string }).base));
+    expect(tilesIn).toEqual([[BASE], ["https://example.test/dem"]]);
+  });
+});
