@@ -25,10 +25,11 @@ const protocol = new Protocol({
   workers,
   // ?prefetch=0 turns prefetching off, ?prefetch=<n> builds n tiles at once (for the benchmark).
   ...(params.has("prefetch") ? { prefetch: Number(params.get("prefetch")) === 0 ? (false as const) : { parallel: Number(params.get("prefetch")) } } : {}),
-  // The plus bundle keeps landuse at orders 6-10 only: finer zooms read it from order 10.
+  // The plus bundle keeps landuse at orders 6-10 only: finer zooms read it from order 10, coarser
+  // ones from order 6 (large green areas only).
   bundles: {
     ...(buildings ? { [buildings]: { wholeFeatures: true } } : {}),
-    ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 } } } : {}),
+    ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, layerMinOrder: { landuse: 6 } } } : {}),
   },
 });
 // ?trace=1 records every tile request (start, end, aborted, bytes) in window.__trace for the benchmark.

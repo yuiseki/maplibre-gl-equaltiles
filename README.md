@@ -104,6 +104,7 @@ new Map({
 | `orderOffset` | `0` | Shift the HEALPix order used for each zoom. `+1` reads tiles twice as fine (4x as many). |
 | `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty, except Mercator z = minOrder + 1, drawn straight from the coarsest tiles. Bundles that start finer than order 6 (the building bundles start at 12) never get an overview. |
 | `wholeFeatures` | `false` | The bundle keeps each feature whole in the tile that holds its centroid, so features reach into neighbouring tiles. Each output tile then also reads the neighbours and clips what reaches in. Set it for the building bundles. |
+| `layerMinOrder` | `{}` | Shallowest order that holds each layer. Coarser zooms read the layer from that order, merged, keeping polygons of at least `floorMinArea` square pixels (default 36), and skip it past `floorMaxTiles` tiles (default 64). |
 | `prefetch` | `{ minZoom: 4, parallel: 16, idleMs: 500 }` | See "Prefetching for zoom-outs". `false` turns it off. |
 | `cacheTileBytes` | `67108864` | Bytes of finished Mercator tiles kept. |
 | `bundles` | `{}` | Options for one bundle, by its URL, over the options above: `{ "https://…/osm-world-buildings": { wholeFeatures: true } }`. |
@@ -122,12 +123,19 @@ new Map({
 The OSM base bundle has almost no `landuse`. Green areas (`landuse`: park, grass, forest,
 cemetery, golf_course, ...) and place names (`places`, with `name`, `name:en`, `population`) are in
 the plus bundle, `https://tiles.equaltiles.org/osm-world-plus` (MVT). It stores `landuse` at
-orders 6 to 10 only, so give it `layerMaxOrder: { landuse: 10 }`:
+orders 6 to 10 only, so give it `layerMaxOrder: { landuse: 10 }` (finer zooms read order 10) and
+`layerMinOrder: { landuse: 6 }` (zooms down to about z6 read order 6, keeping large green areas only):
 
 ```ts
 const plus = "https://tiles.equaltiles.org/osm-world-plus";
-const protocol = new Protocol({ layerMaxOrder: { earth: 9 }, bundles: { [plus]: { layerMaxOrder: { landuse: 10 } } } });
+const protocol = new Protocol({
+  layerMaxOrder: { earth: 9 },
+  bundles: { [plus]: { layerMaxOrder: { landuse: 10 }, layerMinOrder: { landuse: 6 } } },
+});
 ```
+
+Order-6 plus tiles weigh 230-575 KiB around Tokyo, so this costs bytes: a z6.5 view of central Japan
+reads about 7 MB.
 
 In native mode, read `landuse` from a source with `maxzoom: 13` instead (grid zoom = order + 3).
 The examples use it unless `?plus=none`.

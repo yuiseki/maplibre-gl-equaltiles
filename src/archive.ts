@@ -49,6 +49,17 @@ export interface ArchiveOptions {
    */
   layerMaxOrder?: Record<string, number>;
   /**
+   * Shallowest HEALPix order that holds each layer (the plus bundle keeps landuse at orders 6-10).
+   * At zooms whose order is coarser, the layer is read from tiles of that order, merged, and only
+   * its large polygons are kept (`floorMinArea`). Skipped where that needs more than `floorMaxTiles`
+   * tiles.
+   */
+  layerMinOrder?: Record<string, number>;
+  /** Most tiles read for a layerMinOrder layer in one Mercator tile. Default 64. */
+  floorMaxTiles?: number;
+  /** Smallest polygon kept from a layerMinOrder layer read finer than the zoom, in square pixels (512 px tiles). Default 36. */
+  floorMinArea?: number;
+  /**
    * Zooms below the bundle's own range (Mercator z < minOrder + 2): build them from the coarsest
    * order anyway, merging many EqualTiles tiles into each Mercator tile. `layers` keeps only those
    * layers there (all by default). `false` leaves those zooms empty, except one zoom below the
@@ -124,6 +135,28 @@ export function decodeVectorTile(bytes: Uint8Array): SourceLayer[] {
   return isMlt(bytes) ? decodeMlt(bytes) : decodeMvt(bytes);
 }
 
+/**
+ * Polygons whose outer ring is smaller than `minArea` (output units squared) are dropped, with their
+ * holes; other features are kept as they are.
+ */
+export function dropSmallPolygons(features: MvtFeature[], minArea: number): MvtFeature[] {
+  const out: MvtFeature[] = [];
+  for (const f of features) {
+    if (f.type !== 3) { out.push(f); continue; }
+    const geometry: [number, number][][] = [];
+    let keep = false;
+    for (const ring of f.geometry) {
+      let a = 0;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) a += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+      a /= 2;
+      if (a > 0) keep = a >= minArea; // an outer ring (positive in y-down MVT coordinates)
+      if (keep) geometry.push(ring);
+    }
+    if (geometry.length) out.push({ ...f, geometry });
+  }
+  return out;
+}
+
 /** The overview setting in effect for a bundle starting at `minOrder` (see ArchiveOptions.overview). */
 export function resolveOverview(option: ArchiveOptions["overview"], minOrder: number): { minZoom: number; layers?: string[] } | false {
   if (option === false || minOrder > 6) return false;
@@ -156,7 +189,8 @@ async function readIndex(url: string): Promise<EqualTilesIndex> {
 
 export class EqualTilesArchive {
   readonly baseUrl: string;
-  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "overview" | "bundles">>;
+  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "layerMinOrder" | "overview" | "bundles">>;
+  private readonly layerMinOrder: Record<string, number>;
   private readonly decoded = new Map<string, Promise<SourceLayer[] | null>>();
   /** Finished Mercator tiles, least recently used first. */
   private readonly built = new Map<string, Uint8Array>();
@@ -187,10 +221,13 @@ export class EqualTilesArchive {
       cacheVertices: options.cacheVertices ?? 8_000_000,
       wholeFeatures: options.wholeFeatures ?? false,
       cacheTileBytes: options.cacheTileBytes ?? 64 * 1024 * 1024,
+      floorMaxTiles: options.floorMaxTiles ?? 64,
+      floorMinArea: options.floorMinArea ?? 36,
     };
     this.overviewOption = options.overview;
     this.overview = false;
     this.layerMaxOrder = options.layerMaxOrder ?? {};
+    this.layerMinOrder = options.layerMinOrder ?? {};
     this.indexPromise = options.index
       ? Promise.resolve(options.index)
       : readIndex(`${this.baseUrl}/index.json`);
@@ -322,20 +359,40 @@ export class EqualTilesArchive {
       if (!capped.has(max)) capped.set(max, new Set());
       capped.get(max)!.add(name);
     }
-    // Main pass: every layer except the capped ones. Capped layers: one pass per cap order.
+    // Layers that start below the chosen order ("floor" layers) are read from finer tiles.
+    const b = tileBounds(z, x, y);
+    const floored = new Map<number, Set<string>>();
+    for (const [name, min] of Object.entries(this.layerMinOrder)) {
+      if (min <= order) continue;
+      if (!floored.has(min)) floored.set(min, new Set());
+      floored.get(min)!.add(name);
+    }
+    // Main pass: every layer except the capped and floor ones. Capped layers: one pass per cap order.
     const all = (await this.index()).layers;
-    const cappedNames = new Set([...capped.values()].flatMap((v) => [...v]));
+    const cappedNames = new Set([...capped.values(), ...floored.values()].flatMap((v) => [...v]));
     const mainLayers = cappedNames.size && all ? all.filter((n) => !cappedNames.has(n)) : undefined;
     const passes: { order: number; tiles: number[]; layers?: string[] }[] = [{ order, tiles, layers: overview && this.overview ? this.overview.layers ?? mainLayers : mainLayers }];
-    const b = tileBounds(z, x, y);
     for (const [k, names] of capped) passes.push({ order: k, tiles: coverBounds(k, b), layers: [...names].sort() });
+    const floorNames = new Set<string>();
+    for (const [k, names] of floored) {
+      const t = coverBounds(k, b);
+      if (t.length > this.opts.floorMaxTiles) continue;
+      passes.push({ order: k, tiles: t, layers: [...names].sort() });
+      for (const n of names) floorNames.add(n);
+    }
 
     const projected = await Promise.all(passes.map((p) => Promise.all(p.tiles.map((t) => this.projectedTile(p.order, t, p.layers)))));
     signal?.throwIfAborted();
     const layers = new Map<string, MvtFeature[]>();
     const target = { z, x, y, extent: this.opts.extent, buffer: this.opts.buffer, simplify: this.opts.simplify };
     for (const list of projected) for (const pt of list) if (pt) renderTile(pt, target, layers);
-    return encodeMvt([...layers].map(([name, features]) => ({ name, extent: this.opts.extent, features: overview ? mergePolygons(features) : features })));
+    // Floor layers: large polygons only (area in output units: (extent / 512 px)^2 per square pixel).
+    const minArea = this.opts.floorMinArea * (this.opts.extent / 512) ** 2;
+    for (const name of floorNames) {
+      const f = layers.get(name);
+      if (f) layers.set(name, mergePolygons(dropSmallPolygons(f, minArea)));
+    }
+    return encodeMvt([...layers].filter(([, f]) => f.length).map(([name, features]) => ({ name, extent: this.opts.extent, features: overview ? mergePolygons(features) : features })));
   }
 
   /** One source tile decoded, cached briefly (neighbouring grid tiles read the same ones). */
