@@ -109,7 +109,15 @@ from grid z13, the elevation bundle with 3D terrain, and links to the Mercator p
 view: a grid zoom is about the Mercator zoom plus log2(8 face widths / (equator × cos lat)), 0.68
 in Tokyo, and north points 45° to the right of "up" in the equatorial zone (|lat| < 41.8°), where
 meridians are straight in the plane; in the polar caps it turns away from 45° off each face's
-middle meridian.
+middle meridian. Its compass follows that: the needle shows the bearing from true north at the
+centre, and its button turns true north up (MapLibre's own control takes "up" in the plane for
+north).
+
+Shapes are not kept. HEALPix is equal-area, not conformal: in the equatorial zone it is a
+cylindrical equal-area projection, so with north up a distance east-west is drawn
+1 / ((3π/8) cos² lat) times as long as the same distance north-south. That is 1.29 in Tokyo (square
+blocks look wide and low, measured on the page at 35.68° N), 1 at 22.9°, and 0.85 at the equator.
+The tiles are drawn as they are, so the map cannot undo it.
 
 ## Options
 
