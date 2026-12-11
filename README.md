@@ -98,6 +98,19 @@ new Map({
 | Other sources on the same map | any Mercator tiles | only sources cut in the same grid |
 | MapLibre | 5 and 6 | 6 (`addProjection` is experimental) |
 
+The native mode has the rest too, with the same options: elevation bundles give Terrarium tiles
+of the grid (one EqualTiles elevation tile each, turned upside down, as a raster-dem source with
+`tileSize` set to the bundle's tile width, 512), so hill shading and 3D terrain work in the HEALPix
+plane; building bundles are drawn from `minZoom` on (a grid zoom here: tiles above order 12 merge
+the order-12 tiles under them, as Mercator tiles do); bundles load in turn by `priority`, nearest
+the screen centre first, and zoom-outs are prefetched. The example
+([healpix.html](https://yuiseki.github.io/maplibre-gl-equaltiles/healpix.html)) draws buildings
+from grid z13, the elevation bundle with 3D terrain, and links to the Mercator page with the same
+view: a grid zoom is about the Mercator zoom plus log2(8 face widths / (equator × cos lat)), 0.68
+in Tokyo, and north points 45° to the right of "up" in the equatorial zone (|lat| < 41.8°), where
+meridians are straight in the plane; in the polar caps it turns away from 45° off each face's
+middle meridian.
+
 ## Options
 
 `new Protocol(options)`:
@@ -219,8 +232,9 @@ Details checked against the live data, beyond the card:
   rounded to 1/div. The top of Mt Fuji then decodes to 3773 m.
 
 The example draws hill shading and 3D terrain unless `?dem=none`; `?terrain=0` starts with the
-terrain off (the terrain button toggles it). Try `#12.2/35.345/138.735/-25/72` for Mt Fuji. Elevation is drawn
-in Web Mercator only, not in native mode.
+terrain off (the terrain button toggles it). Try `#12.2/35.345/138.735/-25/72` for Mt Fuji. Native
+mode draws elevation too: `equaltiles-healpix://` serves each EqualTiles elevation tile as one grid
+tile (Mt Fuji there: `healpix.html#12.87/35.345/138.735/20/72`).
 
 ## How a zoom picks a HEALPix order
 
@@ -296,6 +310,8 @@ the Earth; fill this layer for the ocean, and keep the background for "outside".
 - Elevation bundles are read (see above), raster image bundles not yet.
 - Elevation tiles are sampled within one HEALPix face; across face edges the nearest edge pixel is
   used, which can leave a faint seam in hill shading there.
+- In a tilted view MapLibre draws the far part from coarser tiles (Mercator z12 jumps to z10, grid
+  zoom likewise). Building bundles have no coarse tiles, so buildings stop there.
 
 ## Develop
 

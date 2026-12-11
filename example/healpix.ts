@@ -4,6 +4,7 @@ import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { healpixCrs, Protocol } from "../src/index.ts";
 import { buildingsBundle, demBundle, equalTilesStyle, plusBundle } from "./style.ts";
+import { HEALPIX_BEARING, linkTo } from "./switch.ts";
 
 setWorkerUrl(workerUrl);
 addProjection(healpixCrs("custom:healpix"));
@@ -24,7 +25,7 @@ const protocol = new Protocol({
   overview: { layers: ["earth"] },
   bundles: {
     // Buildings exist at order 12 only (grid z15); grid z13 and z14 merge the order-12 tiles under
-    // them, as the Mercator example does from z12 (grid z13 is about Mercator z11.7 in Tokyo).
+    // them, as the Mercator example does from z12 (grid z13 is about Mercator z12.3 in Tokyo).
     // ?bldminzoom= sets the first grid zoom, ?bldarea= drops buildings under that many square pixels.
     ...(buildings ? { [buildings]: { wholeFeatures: true, minZoom: Number(params.get("bldminzoom") ?? 13), floorMinArea: Number(params.get("bldarea") ?? 0), priority: order ? 2 : 0 } } : {}),
     ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, priority: order ? 1 : 0 } } : {}),
@@ -54,13 +55,15 @@ style.layers.splice(ocean, 1,
 
 // Face coordinates run north-east (x) and north-west (y), so north is 45 degrees to the right of "up" in
 // the plane. A bearing of 45 turns the view so north is up.
-const map = new MaplibreMap({ container: "map", style, center: [139.767, 35.681], zoom: 10, bearing: 45, maxPitch: 85, hash: true });
+const map = new MaplibreMap({ container: "map", style, center: [139.767, 35.681], zoom: 10, bearing: HEALPIX_BEARING, maxPitch: 85, hash: true });
 mapForCenter = map;
 map.addControl(new NavigationControl({ visualizePitch: true, visualizeRoll: true, showZoom: true, showCompass: true }));
 if (dem) map.addControl(new TerrainControl({ source: "dem-terrain", exaggeration: 1 }));
-const show = () => { document.getElementById("zoom")!.textContent = `z${map.getZoom().toFixed(1)}`; };
+// The zoom and the HEALPix order of the tiles drawn at it (grid zoom = order + 3).
+const show = () => { const z = map.getZoom(); document.getElementById("zoom")!.textContent = `z${z.toFixed(1)} · Norder ${Math.max(0, Math.floor(z) - 3)}`; };
 map.on("zoomend", show);
 show();
+linkTo(document.getElementById("other") as HTMLAnchorElement, map, "./", false);
 (window as unknown as { map: MaplibreMap }).map = map;
 // The protocol too, to ask it for tiles from the console.
 (window as unknown as { protocol: Protocol }).protocol = protocol;

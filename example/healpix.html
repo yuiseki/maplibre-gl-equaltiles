@@ -8,11 +8,12 @@
     <style>
       html, body, #map { margin: 0; height: 100%; }
       #info { position: absolute; top: 8px; left: 8px; background: #fffd; padding: 6px 10px; font: 13px/1.4 system-ui, sans-serif; border-radius: 4px; }
+      #info a { color: #2a5d8f; }
     </style>
   </head>
   <body>
     <div id="map"></div>
-    <div id="info">EqualTiles in the HEALPix projection (native, no reprojection) &middot; <span id="zoom"></span></div>
+    <div id="info">EqualTiles in the HEALPix projection (native, no reprojection) &middot; <span id="zoom"></span> &middot; <a id="other" href="./">in Web Mercator</a></div>
     <script type="module" src="./healpix.ts"></script>
   </body>
 </html>

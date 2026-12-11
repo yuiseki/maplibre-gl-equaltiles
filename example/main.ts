@@ -3,6 +3,7 @@ import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { Protocol } from "../src/index.ts";
 import { buildingsBundle, demBundle, equalTilesStyle, plusBundle } from "./style.ts";
+import { linkTo } from "./switch.ts";
 
 // maplibre-gl v6 under a bundler needs the worker URL, or it silently draws only the background.
 setWorkerUrl(workerUrl);
@@ -88,4 +89,5 @@ if (dem) map.addControl(new TerrainControl({ source: "dem-terrain", exaggeration
 const show = () => { document.getElementById("zoom")!.textContent = `z${map.getZoom().toFixed(1)}`; };
 map.on("zoomend", show);
 show();
+linkTo(document.getElementById("other") as HTMLAnchorElement, map, "healpix.html", true);
 (window as unknown as { map: MaplibreMap }).map = map;
