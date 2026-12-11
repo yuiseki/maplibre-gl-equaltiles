@@ -2,6 +2,10 @@
 
 Show [EqualTiles](https://equaltiles.org) in [MapLibre GL JS](https://maplibre.org/).
 
+Demo: <https://yuiseki.github.io/maplibre-gl-equaltiles/> (Mt Fuji in 3D:
+[#12.2/35.345/138.735/-25/72](https://yuiseki.github.io/maplibre-gl-equaltiles/#12.2/35.345/138.735/-25/72);
+the HEALPix projection itself: [healpix.html](https://yuiseki.github.io/maplibre-gl-equaltiles/healpix.html)).
+
 EqualTiles cuts the globe with the HEALPix grid: every tile at a level has the same area, and the
 tiles are packed into one PMTiles archive per HEALPix base face. MapLibre draws Web Mercator tiles.
 This plugin sits between the two as a `maplibregl.addProtocol` handler: for each Web Mercator tile
@@ -297,7 +301,11 @@ npm install
 npm test             # unit tests (vitest)
 npm run dev          # example at http://127.0.0.1:5180/
 npm run build        # build/ (ES module, UMD, types)
+npm run build:example  # dist-example/, the demo site
 ```
+
+Every push to `main` runs the tests and publishes `dist-example/` to GitHub Pages
+(`.github/workflows/pages.yml`).
 
 `src/vendor/healpix.ts` is the HEALPix index math from the
 [EqualTiles repository](https://github.com/kenjiyoshidahome2026-bit/equaltiles) (MIT).
