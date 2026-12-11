@@ -2,7 +2,7 @@ import { addProtocol, GlobeControl, Map as MaplibreMap, NavigationControl, prewa
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { Protocol } from "../src/index.ts";
-import { buildingsBundle, equalTilesStyle } from "./style.ts";
+import { buildingsBundle, equalTilesStyle, plusBundle } from "./style.ts";
 
 // maplibre-gl v6 under a bundler needs the worker URL, or it silently draws only the background.
 setWorkerUrl(workerUrl);
@@ -15,6 +15,7 @@ const params = new URLSearchParams(location.search);
 const workers = params.has("workers") ? Number(params.get("workers")) : undefined;
 const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";
 const buildings = buildingsBundle(params);
+const plus = plusBundle(params);
 
 // Below z6 the base bundle has no tiles of its own size: build those zooms from order 4, land only.
 // Each building is stored whole in the tile holding its centroid, so building tiles read their neighbours.
@@ -24,7 +25,11 @@ const protocol = new Protocol({
   workers,
   // ?prefetch=0 turns prefetching off, ?prefetch=<n> builds n tiles at once (for the benchmark).
   ...(params.has("prefetch") ? { prefetch: Number(params.get("prefetch")) === 0 ? (false as const) : { parallel: Number(params.get("prefetch")) } } : {}),
-  ...(buildings ? { bundles: { [buildings]: { wholeFeatures: true } } } : {}),
+  // The plus bundle keeps landuse at orders 6-10 only: finer zooms read it from order 10.
+  bundles: {
+    ...(buildings ? { [buildings]: { wholeFeatures: true } } : {}),
+    ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 } } } : {}),
+  },
 });
 // ?trace=1 records every tile request (start, end, aborted, bytes) in window.__trace for the benchmark.
 if (params.get("trace") === "1") {
@@ -45,7 +50,7 @@ if (params.get("trace") === "1") {
 const map = new MaplibreMap({
   container: "map",
   // ?style=<url> shows another style instead (a Mercator baseline for the benchmark).
-  style: params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0"),
+  style: params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0", plus && `equaltiles://${plus}`),
   center: [139.767, 35.681],
   zoom: 10,
   hash: true,

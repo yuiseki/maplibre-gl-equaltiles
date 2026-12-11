@@ -5,7 +5,7 @@ import type { FillExtrusionLayerSpecification, StyleSpecification } from "maplib
  * with buildings from an EqualTiles building bundle (layer buildings, height and min_height in metres)
  * when `buildingsUrl` is given.
  */
-export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underlay = true): StyleSpecification {
+export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underlay = true, plusUrl?: string): StyleSpecification {
   const road = (id: string, filter: unknown[], color: string, width: [number, number, number, number]) => ({
     id,
     type: "line" as const,
@@ -21,6 +21,8 @@ export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underl
     glyphs: "https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf",
     sources: {
       equaltiles: { type: "vector", url: sourceUrl },
+      // Green areas (landuse: park, grass, forest, ...) and place names, which the base bundle lacks.
+      ...(plusUrl ? { plus: { type: "vector" as const, url: plusUrl } } : {}),
       // Land from the coarse tiles only (maxzoom 6), always loaded and stretched under the detailed
       // map, so a zoom-out never shows bare ocean while the detailed tiles are on their way.
       ...(underlay ? { "earth-low": { type: "vector" as const, tiles: [`${sourceUrl}/{z}/{x}/{y}`], minzoom: 0, maxzoom: 6 } } : {}), ...(buildingsUrl ? { buildings: { type: "vector" as const, url: buildingsUrl } } : {}) },
@@ -28,7 +30,7 @@ export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underl
       { id: "ocean", type: "background", paint: { "background-color": "#a9cbe0" } },
       ...(underlay ? [{ id: "earth-low", type: "fill" as const, source: "earth-low", "source-layer": "earth", maxzoom: 11, paint: { "fill-color": "#f2efe6" } }] : []),
       { id: "earth", type: "fill", source: "equaltiles", "source-layer": "earth", paint: { "fill-color": "#f2efe6" } },
-      { id: "landuse", type: "fill", source: "equaltiles", "source-layer": "landuse", paint: { "fill-color": ["match", ["get", "kind"], ["forest", "wood"], "#d6e6c8", ["park", "grass", "garden"], "#dcebcd", "#ebe7dc"], "fill-opacity": 0.8 } },
+      { id: "landuse", type: "fill", source: plusUrl ? "plus" : "equaltiles", "source-layer": "landuse", paint: { "fill-color": ["match", ["get", "kind"], ["forest", "wood"], "#d6e6c8", ["park", "grass", "garden"], "#dcebcd", "#ebe7dc"], "fill-opacity": 0.8 } },
       { id: "water", type: "fill", source: "equaltiles", "source-layer": "water", filter: ["==", ["geometry-type"], "Polygon"], paint: { "fill-color": "#a9cbe0" } },
       { id: "waterway", type: "line", source: "equaltiles", "source-layer": "water", filter: ["==", ["geometry-type"], "LineString"], paint: { "line-color": "#a9cbe0", "line-width": ["interpolate", ["linear"], ["zoom"], 8, 0.5, 14, 3] } },
       road("path", ["==", ["get", "kind"], "path"], "#c9b9a6", [14, 0.5, 18, 3]),
@@ -52,7 +54,7 @@ export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underl
       {
         id: "places",
         type: "symbol",
-        source: "equaltiles",
+        source: plusUrl ? "plus" : "equaltiles",
         "source-layer": "places",
         layout: { "text-field": ["get", "name"], "text-font": ["Open Sans Semibold"], "text-size": 12 },
         paint: { "text-color": "#333", "text-halo-color": "#fff", "text-halo-width": 1.5 },
@@ -69,4 +71,10 @@ export function buildingsBundle(params: URLSearchParams): string | undefined {
   };
   const b = params.get("buildings") ?? "osm";
   return b === "none" ? undefined : named[b] ?? b;
+}
+
+/** Green areas and place names bundle from ?plus=: the OSM plus bundle (default), a URL, or none. */
+export function plusBundle(params: URLSearchParams): string | undefined {
+  const p = params.get("plus") ?? "https://tiles.equaltiles.org/osm-world-plus";
+  return p === "none" ? undefined : p;
 }

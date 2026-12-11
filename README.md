@@ -104,6 +104,8 @@ new Map({
 | `orderOffset` | `0` | Shift the HEALPix order used for each zoom. `+1` reads tiles twice as fine (4x as many). |
 | `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty, except Mercator z = minOrder + 1, drawn straight from the coarsest tiles. Bundles that start finer than order 6 (the building bundles start at 12) never get an overview. |
 | `wholeFeatures` | `false` | The bundle keeps each feature whole in the tile that holds its centroid, so features reach into neighbouring tiles. Each output tile then also reads the neighbours and clips what reaches in. Set it for the building bundles. |
+| `prefetch` | `{ minZoom: 4, parallel: 16, idleMs: 500 }` | See "Prefetching for zoom-outs". `false` turns it off. |
+| `cacheTileBytes` | `67108864` | Bytes of finished Mercator tiles kept. |
 | `bundles` | `{}` | Options for one bundle, by its URL, over the options above: `{ "https://…/osm-world-buildings": { wholeFeatures: true } }`. |
 | `simplify` | `1` | Douglas–Peucker tolerance in output units (extent 4096). Rings smaller than its square are dropped. |
 | `maxSourceTiles` | `32` | Inside the bundle's range: if one Mercator tile would need more EqualTiles tiles than this, return an empty tile. |
@@ -114,6 +116,21 @@ new Map({
 | `scheme` | `"equaltiles"` | The protocol name used in URLs. |
 | `workers` | `1` | Web Workers that fetch, decode, reproject and encode. `0` does the work on the calling thread (the default in Node). Neighbouring tiles go to the same worker so they share its cache. |
 | `createWorker` | bundled | Makes one worker. The package ships its worker inlined (a Blob URL); pass your own if a Content Security Policy forbids that. |
+
+## Parks and place names
+
+The OSM base bundle has almost no `landuse`. Green areas (`landuse`: park, grass, forest,
+cemetery, golf_course, ...) and place names (`places`, with `name`, `name:en`, `population`) are in
+the plus bundle, `https://tiles.equaltiles.org/osm-world-plus` (MVT). It stores `landuse` at
+orders 6 to 10 only, so give it `layerMaxOrder: { landuse: 10 }`:
+
+```ts
+const plus = "https://tiles.equaltiles.org/osm-world-plus";
+const protocol = new Protocol({ layerMaxOrder: { earth: 9 }, bundles: { [plus]: { layerMaxOrder: { landuse: 10 } } } });
+```
+
+In native mode, read `landuse` from a source with `maxzoom: 13` instead (grid zoom = order + 3).
+The examples use it unless `?plus=none`.
 
 ## Buildings
 
@@ -143,6 +160,15 @@ A HEALPix tile of order k is about sqrt(π/3)/2^k Earth radii wide; a Mercator t
 2π·cos(lat)/2^z wide. The plugin picks the k that makes them the same size, about z − 2.6 at the
 equator, clamped to the bundle's `minOrder`..`maxOrder`. The tiles that overlap a Mercator tile
 are found by walking HEALPix neighbours from the tile under its centre (usually 4 to 14 tiles).
+
+## Prefetching for zoom-outs
+
+EqualTiles keep coarse data only in coarse tiles. A zoom-out therefore needs large low-zoom tiles
+that nothing has asked for yet, and MapLibre aborts the tiles of every zoom it passes through.
+Half a second after the map last asked for a tile, the protocol builds the ancestors of the tiles
+drawn, and their neighbours, down to z4 (`prefetch`), and keeps finished tiles (`cacheTileBytes`).
+The example also draws land from a `maxzoom: 6` source under the map up to z11, so a zoom-out never
+shows bare ocean. `scripts/bench-zoom.ts` measures zooming against Mercator styles.
 
 ## How tiles are fetched
 

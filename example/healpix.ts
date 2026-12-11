@@ -3,22 +3,28 @@ import { addProjection, addProtocol, Map as MaplibreMap, NavigationControl, setW
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { healpixCrs, Protocol } from "../src/index.ts";
-import { buildingsBundle, equalTilesStyle } from "./style.ts";
+import { buildingsBundle, equalTilesStyle, plusBundle } from "./style.ts";
 
 setWorkerUrl(workerUrl);
 addProjection(healpixCrs("custom:healpix"));
 const params = new URLSearchParams(location.search);
 const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";
 const buildings = buildingsBundle(params);
-const protocol = new Protocol({ overview: { layers: ["earth"] }, ...(buildings ? { bundles: { [buildings]: { wholeFeatures: true } } } : {}) });
+const plus = plusBundle(params);
+const protocol = new Protocol({ overview: { layers: ["earth"] }, bundles: { ...(buildings ? { [buildings]: { wholeFeatures: true } } : {}), ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 } } } : {}) } });
 addProtocol("equaltiles-healpix", protocol.healpix);
 
 // Same layers as the Mercator example. "earth" stops at order 9 (grid zoom 12) in the OSM bundle,
 // so it gets its own source with maxzoom 12 and MapLibre overzooms it.
-const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`, buildings && `equaltiles-healpix://${buildings}`, false);
+const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`, buildings && `equaltiles-healpix://${buildings}`, false, plus && `equaltiles-healpix://${plus}`);
 style.projection = { type: "custom:healpix" } as never;
 style.sources.earth = { type: "vector", tiles: [`equaltiles-healpix://${bundle}/{z}/{x}/{y}`], minzoom: 0, maxzoom: 12 };
 for (const l of style.layers) if (l.id === "earth") (l as { source: string }).source = "earth";
+// The plus bundle keeps landuse at orders 6-10 only (grid zoom 13): the same trick.
+if (plus) {
+  style.sources["plus-landuse"] = { type: "vector", tiles: [`equaltiles-healpix://${plus}/{z}/{x}/{y}`], minzoom: 0, maxzoom: 13 };
+  for (const l of style.layers) if (l.id === "landuse") (l as { source: string }).source = "plus-landuse";
+}
 // Outside the 12 faces the plane is not the Earth: paint the ocean from the "healpix" face layer instead.
 const ocean = style.layers.findIndex((l) => l.id === "ocean");
 style.layers.splice(ocean, 1,
