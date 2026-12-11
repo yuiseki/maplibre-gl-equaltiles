@@ -7,7 +7,7 @@ import { clipLine, clipRing, type Pt } from "./clip.js";
 import { simplifyLine, simplifyRing } from "./simplify.js";
 import { MAX_MERCATOR_LAT } from "./mercator.js";
 import { MVT_LINESTRING, MVT_POINT, MVT_POLYGON, type MvtFeature, type PropValue } from "./mvt.js";
-import { xyfToLonLat, type HpxCell } from "./vendor/healpix.js";
+import { xyfToLoc, type HpxCell } from "./vendor/healpix.js";
 
 /** A decoded source feature: integer coordinates in the EqualTiles tile (y up), parts as MLT gives them. */
 export interface SourceFeature {
@@ -91,15 +91,30 @@ function cleanProps(props: Record<string, unknown>): Record<string, PropValue> {
 
 const D2R = Math.PI / 180;
 const S_MAX = Math.sin(MAX_MERCATOR_LAT * D2R);
+const INV_4PI = 1 / (4 * Math.PI), INV_2PI = 1 / (2 * Math.PI);
+const zphi = [0, 0];
+
+/**
+ * Face (x, y) straight to Web Mercator (x, y in [0, 1], y down). HEALPix gives z = sin(latitude)
+ * directly, which is all Mercator needs, so there is no asin/sin round trip through degrees.
+ */
+export function faceToMercator(face: number, x: number, y: number, out: [number, number]): [number, number] {
+  xyfToLoc(face, x, y, zphi);
+  let mx = zphi[1] * INV_2PI + 0.5;
+  if (mx >= 1) mx -= 1;
+  const z = zphi[0] > S_MAX ? S_MAX : zphi[0] < -S_MAX ? -S_MAX : zphi[0];
+  out[0] = mx;
+  out[1] = 0.5 - Math.log((1 + z) / (1 - z)) * INV_4PI;
+  return out;
+}
 
 /** Moves one EqualTiles tile into Mercator. `keep` filters layers by name. */
 export function projectTile(layers: SourceLayer[], order: number, cell: HpxCell, keep?: (name: string) => boolean): ProjectedTile {
   const n = 2 ** order;
-  const ll = [0, 0];
-  xyfToLonLat(cell.face, (cell.ix + 0.5) / n, (cell.iy + 0.5) / n, ll);
-  const ax = (ll[0] + 180) / 360;
-  const merY = (lat: number) => { const s = Math.max(-S_MAX, Math.min(S_MAX, Math.sin(lat * D2R))); return 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI); };
-  const ay = merY(ll[1]);
+  const m: [number, number] = [0, 0];
+  faceToMercator(cell.face, (cell.ix + 0.5) / n, (cell.iy + 0.5) / n, m);
+  const ax = m[0], ay = m[1];
+  const face = cell.face, ix = cell.ix, iy = cell.iy, invN = 1 / n;
   let vertices = 0, minX = Infinity, maxX = -Infinity;
   const out: ProjectedTile["layers"] = [];
   for (const layer of layers) {
@@ -119,13 +134,14 @@ export function projectTile(layers: SourceLayer[], order: number, cell: HpxCell,
         if (mvtType === MVT_POLYGON && len > 1 && part[0].x === part[len - 1].x && part[0].y === part[len - 1].y) len--;
         const a = new Float32Array(len * 2);
         let prevX = ax, bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity, area = 0;
+        const invE = 1 / E;
         for (let i = 0; i < len; i++) {
           const v = part[i];
-          xyfToLonLat(cell.face, (cell.ix + v.x / E) / n, (cell.iy + v.y / E) / n, ll);
-          let mx = (ll[0] + 180) / 360;
+          faceToMercator(face, (ix + v.x * invE) * invN, (iy + v.y * invE) * invN, m);
+          let mx = m[0];
           mx += Math.round(prevX - mx); // keep longitudes continuous (across the antimeridian)
           prevX = mx;
-          const x = (mx - ax) * n, y = (merY(ll[1]) - ay) * n;
+          const x = (mx - ax) * n, y = (m[1] - ay) * n;
           a[2 * i] = x; a[2 * i + 1] = y;
           if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
           if (outer) { const w = part[(i + len - 1) % len]; area += (w.x - v.x) * (v.y + w.y); }
