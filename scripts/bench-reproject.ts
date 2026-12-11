@@ -105,7 +105,9 @@ for (const [vname, z, lng, lat] of views) {
     const read = async (f: number, o: number, x: number, y: number) => { const b = await disk(f, o, x, y); used.set(`${f}/${o}/${x}/${y}`, b?.byteLength ?? 0); return b; };
     const usage = () => { const u = used; used = new Map(); return { n: u.size, kib: [...u.values()].reduce((a, b) => a + b, 0) / 1024 }; };
     const mt = mercatorTiles(z, lng, lat, idx.maxOrder + 3), gt = gridTiles(z, lng, lat, idx.maxOrder + GRID_ZOOM_OFFSET);
-    const fresh = () => new EqualTilesArchive(url, { ...options, index: idx, readTile: read });
+    // ORDER_OFFSET=-0.5 picks orders as the HEALPix CRS does (rounded down); Mercator tiles only.
+    const off = Number(process.env.ORDER_OFFSET ?? 0);
+    const fresh = () => new EqualTilesArchive(url, { ...options, orderOffset: off, index: idx, readTile: read });
     // Fill the cache (network on the first run of the script).
     await Promise.all(mt.map(([a, b, c]) => fresh().mercatorTile(a, b, c)));
     const mu = usage();

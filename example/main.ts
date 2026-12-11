@@ -32,6 +32,9 @@ let mapForCenter: MaplibreMap | undefined;
 const protocol = new Protocol({
   center: () => (mapForCenter ? mapForCenter.getCenter().toArray() as [number, number] : [0, 0]),
   ...(params.has("parallel") ? { parallelTiles: Number(params.get("parallel")) } : {}),
+  // ?orderoffset=-0.5 rounds the HEALPix order down instead of to the nearest, as the HEALPix page
+  // does: about half the source data, with the finer roads and names appearing half a zoom later.
+  ...(params.has("orderoffset") ? { orderOffset: Number(params.get("orderoffset")) } : {}),
   layerMaxOrder: { earth: 9 },
   overview: { layers: ["earth"] },
   workers,

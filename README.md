@@ -126,7 +126,7 @@ The tiles are drawn as they are, so the map cannot undo it.
 | Option | Default | Meaning |
 |---|---|---|
 | `layerMaxOrder` | `{}` | Deepest HEALPix order that holds each layer. A bundle may stop storing a layer at some order and expect readers to take it from the parent tiles; deeper zooms then read that layer from the coarser tiles. |
-| `orderOffset` | `0` | Shift the HEALPix order used for each zoom. `+1` reads tiles twice as fine (4x as many). |
+| `orderOffset` | `0` | Shift the HEALPix order used for each zoom. `+1` reads tiles twice as fine (4x as many). `-0.5` rounds down instead of to the nearest, like the HEALPix page; the example takes `?orderoffset=-0.5`. |
 | `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty, except Mercator z = minOrder + 1, drawn straight from the coarsest tiles. Bundles that start finer than order 6 (the building bundles start at 12) never get an overview. |
 | `wholeFeatures` | `false` | The bundle keeps each feature whole in the tile that holds its centroid, so features reach into neighbouring tiles. Each output tile then also reads the neighbours and clips what reaches in. Set it for the building bundles. |
 | `layerMinOrder` | `{}` | Shallowest order that holds each layer. Coarser zooms read the layer from that order, merged, keeping polygons of at least `floorMinArea` square pixels (default 36), and skip it past `floorMaxTiles` tiles (default 64). |
