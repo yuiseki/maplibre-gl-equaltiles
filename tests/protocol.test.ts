@@ -126,7 +126,24 @@ describe("Protocol", () => {
     const { data } = await proto.tile({ url: "equaltiles://https://example.test/b/0/0/0" });
     expect((data as ArrayBuffer).byteLength).toBe(0);
     expect(reads).toEqual([]);
-    expect((await proto.tile({ url: "equaltiles://https://example.test/b" })).data).toMatchObject({ minzoom: 6 });
+    // One zoom below the range is still drawn straight from the coarsest tiles.
+    expect((await proto.tile({ url: "equaltiles://https://example.test/b" })).data).toMatchObject({ minzoom: 5 });
+  });
+
+  it("turns the overview off by default for bundles that start at a fine order", async () => {
+    const reads: string[] = [];
+    const proto = new Protocol({ workers: 0 });
+    proto.add(new EqualTilesArchive("https://example.test/bld", {
+      index: { minOrder: 12, maxOrder: 12, extent: 4096, layers: ["buildings"], faces: Array.from({ length: 12 }, (_, f) => ({ face: f, file: `face${f}.pmtiles` })) },
+      readTile: async (f, o, x, y) => { reads.push(`${f}/${o}/${x}/${y}`); return undefined; },
+    }));
+    expect((await proto.tile({ url: "equaltiles://https://example.test/bld" })).data).toMatchObject({ minzoom: 13 });
+    expect((await proto.healpix({ url: "equaltiles-healpix://https://example.test/bld" })).data).toMatchObject({ minzoom: 15 });
+    await proto.tile({ url: "equaltiles://https://example.test/bld/10/909/403" });
+    expect(reads).toEqual([]);
+    await proto.tile({ url: "equaltiles://https://example.test/bld/13/7276/3225" });
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.length).toBeLessThanOrEqual(32);
   });
 
 });

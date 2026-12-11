@@ -1,7 +1,11 @@
-import type { StyleSpecification } from "maplibre-gl";
+import type { FillExtrusionLayerSpecification, StyleSpecification } from "maplibre-gl";
 
-/** A plain style for the EqualTiles OSM base bundle (layers earth, landuse, water, roads, places). */
-export function equalTilesStyle(sourceUrl: string): StyleSpecification {
+/**
+ * A plain style for the EqualTiles OSM base bundle (layers earth, landuse, water, roads, places),
+ * with buildings from an EqualTiles building bundle (layer buildings, height and min_height in metres)
+ * when `buildingsUrl` is given.
+ */
+export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string): StyleSpecification {
   const road = (id: string, filter: unknown[], color: string, width: [number, number, number, number]) => ({
     id,
     type: "line" as const,
@@ -15,7 +19,7 @@ export function equalTilesStyle(sourceUrl: string): StyleSpecification {
     version: 8,
     projection: { type: "globe" },
     glyphs: "https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf",
-    sources: { equaltiles: { type: "vector", url: sourceUrl } },
+    sources: { equaltiles: { type: "vector", url: sourceUrl }, ...(buildingsUrl ? { buildings: { type: "vector" as const, url: buildingsUrl } } : {}) },
     layers: [
       { id: "ocean", type: "background", paint: { "background-color": "#a9cbe0" } },
       { id: "earth", type: "fill", source: "equaltiles", "source-layer": "earth", paint: { "fill-color": "#f2efe6" } },
@@ -27,6 +31,19 @@ export function equalTilesStyle(sourceUrl: string): StyleSpecification {
       road("major", ["==", ["get", "kind"], "major_road"], "#fde8a8", [8, 0.5, 18, 16]),
       road("highway", ["==", ["get", "kind"], "highway"], "#f6b26b", [5, 0.5, 18, 20]),
       { ...road("rail", ["==", ["get", "kind"], "rail"], "#9a9a9a", [10, 0.5, 18, 3]), paint: { "line-color": "#9a9a9a", "line-width": 1, "line-dasharray": [3, 2] } },
+      ...(buildingsUrl ? [<FillExtrusionLayerSpecification>{
+        id: "buildings",
+        type: "fill-extrusion",
+        source: "buildings",
+        "source-layer": "buildings",
+        paint: {
+          "fill-extrusion-color": "#d9d0c4",
+          // Most machine-extracted footprints have no height: draw them as low blocks.
+          "fill-extrusion-height": ["coalesce", ["get", "height"], 6],
+          "fill-extrusion-base": ["coalesce", ["get", "min_height"], 0],
+          "fill-extrusion-opacity": 0.85,
+        },
+      }] : []),
       {
         id: "places",
         type: "symbol",
@@ -37,4 +54,14 @@ export function equalTilesStyle(sourceUrl: string): StyleSpecification {
       },
     ],
   };
+}
+
+/** Building bundle from ?buildings=: osm (MVT, the default), overture (MLT, on Hugging Face), a URL, or none. */
+export function buildingsBundle(params: URLSearchParams): string | undefined {
+  const named: Record<string, string> = {
+    osm: "https://tiles.equaltiles.org/osm-world-buildings",
+    overture: "https://huggingface.co/datasets/KenjiYoshida/equaltiles-overture-buildings/resolve/main/world",
+  };
+  const b = params.get("buildings") ?? "osm";
+  return b === "none" ? undefined : named[b] ?? b;
 }

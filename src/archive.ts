@@ -2,14 +2,17 @@
 import { PMTiles } from "pmtiles";
 import { BatchReader } from "./batch-reader.js";
 import { decodeTile } from "@maplibre/mlt";
+import { VectorTile } from "@mapbox/vector-tile";
+import { PbfReader } from "pbf";
 import { chooseOrder, coverBounds } from "./cover.js";
-import { tileBounds } from "./mercator.js";
+import { tileBounds, type LonLatBounds } from "./mercator.js";
 import { encodeMvt, type MvtFeature, type MvtLayer } from "./mvt.js";
 import { mergePolygons, projectTile, renderTile, type ProjectedTile, type SourceLayer } from "./projected.js";
 import { cellOf } from "./vendor/healpix.js";
 import { GRID_ZOOM_OFFSET, gridToTile } from "./healpix-crs.js";
 import { flipLayers } from "./native.js";
 import { simplifyLine, simplifyRing } from "./simplify.js";
+import { clipLine, clipRing } from "./clip.js";
 
 /** The catalog file of a bundle (SPEC.md section 7). */
 export interface EqualTilesIndex {
@@ -48,7 +51,10 @@ export interface ArchiveOptions {
   /**
    * Zooms below the bundle's own range (Mercator z < minOrder + 2): build them from the coarsest
    * order anyway, merging many EqualTiles tiles into each Mercator tile. `layers` keeps only those
-   * layers there (all by default). `false` leaves those zooms empty. Default `{ minZoom: 0 }`.
+   * layers there (all by default). `false` leaves those zooms empty, except one zoom below the
+   * range, which is drawn from the coarsest tiles directly while it needs no more than
+   * `maxSourceTiles` of them. Default `{ minZoom: 0 }`. Bundles that start finer than order 6 never
+   * get an overview (the building bundles start at order 12: one would read millions of tiles).
    */
   overview?: { minZoom?: number; layers?: string[] } | false;
   /** Douglas–Peucker tolerance in output units (extent 4096). Default 1. */
@@ -57,6 +63,15 @@ export interface ArchiveOptions {
   maxRequests?: number;
   /** Total vertices kept in the cache of projected tiles (8 bytes each). Default 8 million. */
   cacheVertices?: number;
+  /**
+   * The bundle stores each feature whole in one tile (the one holding its centroid), so features
+   * reach into neighbouring tiles, as in the EqualTiles building bundles. Then every output tile also
+   * takes what reaches in from its neighbours, and clips it. Default false (base maps are cut at
+   * tile edges, and reading neighbours would only cost).
+   */
+  wholeFeatures?: boolean;
+  /** Options for particular bundles, by bundle URL; they override the options above for that bundle. */
+  bundles?: Record<string, Omit<ArchiveOptions, "readTile" | "index" | "bundles">>;
   /** Replaces the PMTiles reader, for tests or other storage. */
   readTile?: RawTileReader;
   /** Replaces fetching index.json. */
@@ -77,10 +92,72 @@ export function decodeMlt(bytes: Uint8Array): SourceLayer[] {
   }));
 }
 
+/** Decodes an MVT tile into the same shape (MVT types 1/2/3 become MLT's multi types 3/4/5). */
+export function decodeMvt(bytes: Uint8Array): SourceLayer[] {
+  const vt = new VectorTile(new PbfReader(bytes));
+  return Object.values(vt.layers).map((layer) => {
+    const features = [];
+    for (let i = 0; i < layer.length; i++) {
+      const f = layer.feature(i);
+      features.push({ id: f.id, type: f.type === 1 ? 3 : f.type === 2 ? 4 : f.type === 3 ? 5 : -1, parts: f.loadGeometry(), properties: f.properties as Record<string, unknown> });
+    }
+    return { name: layer.name, extent: layer.extent, features };
+  });
+}
+
+/**
+ * True for MLT, false for MVT. An MLT tile starts with a layer's length (a varint) and then its tag
+ * 0x01; in MVT that byte is the first field tag of a layer (0x0a, 0x12, 0x1a, 0x22, 0x28, 0x78),
+ * never 0x01.
+ */
+export function isMlt(bytes: Uint8Array): boolean {
+  let i = 0;
+  while (i < bytes.length && bytes[i] & 0x80) i++;
+  return bytes[i + 1] === 0x01;
+}
+
+/** Decodes an EqualTiles tile, MLT or MVT. */
+export function decodeVectorTile(bytes: Uint8Array): SourceLayer[] {
+  if (bytes.length === 0) return [];
+  return isMlt(bytes) ? decodeMlt(bytes) : decodeMvt(bytes);
+}
+
+/** The overview setting in effect for a bundle starting at `minOrder` (see ArchiveOptions.overview). */
+export function resolveOverview(option: ArchiveOptions["overview"], minOrder: number): { minZoom: number; layers?: string[] } | false {
+  if (option === false || minOrder > 6) return false;
+  return { minZoom: option?.minZoom ?? 0, layers: option?.layers };
+}
+
+/**
+ * Bounds grown by 6 % of a HEALPix tile of `order` on every side: whole features (buildings) reach
+ * that far out of the tile that stores them (about 70 m at order 12 in the building bundles).
+ */
+function widen(b: LonLatBounds, order: number): LonLatBounds {
+  const side = (Math.sqrt(Math.PI / 3) / 2 ** order) * (180 / Math.PI); // tile width in degrees of latitude
+  const m = 0.06 * side, lat = Math.max(Math.abs(b.north), Math.abs(b.south));
+  const mLon = m / Math.max(Math.cos((lat * Math.PI) / 180), 0.01);
+  return { west: Math.max(-180, b.west - mLon), east: Math.min(180, b.east + mLon), south: Math.max(-90, b.south - m), north: Math.min(90, b.north + m) };
+}
+
+/** Reads index.json, also when it is stored gzip-compressed without a Content-Encoding header. */
+async function readIndex(url: string): Promise<EqualTilesIndex> {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`EqualTiles: ${url} returned ${r.status}`);
+  const buf = new Uint8Array(await r.arrayBuffer());
+  let text: string;
+  if (buf[0] === 0x1f && buf[1] === 0x8b) {
+    const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"));
+    text = await new Response(stream).text();
+  } else text = new TextDecoder().decode(buf);
+  return JSON.parse(text) as EqualTilesIndex;
+}
+
 export class EqualTilesArchive {
   readonly baseUrl: string;
-  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "overview">>;
-  private readonly overview: { minZoom: number; layers?: string[] } | false;
+  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "overview" | "bundles">>;
+  private readonly decoded = new Map<string, Promise<SourceLayer[] | null>>();
+  private overview: { minZoom: number; layers?: string[] } | false;
+  private readonly overviewOption: ArchiveOptions["overview"];
   private cachedVertices = 0;
   private readonly cacheSizes = new Map<string, number>();
   private readonly layerMaxOrder: Record<string, number>;
@@ -89,8 +166,9 @@ export class EqualTilesArchive {
   private readonly faces = new Map<number, BatchReader>();
   private readonly cache = new Map<string, Promise<ProjectedTile | null>>();
 
-  constructor(baseUrl: string, options: ArchiveOptions = {}) {
+  constructor(baseUrl: string, allOptions: ArchiveOptions = {}) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
+    const options: ArchiveOptions = { ...allOptions, ...(allOptions.bundles?.[this.baseUrl] ?? {}) };
     this.opts = {
       orderOffset: options.orderOffset ?? 0,
       maxSourceTiles: options.maxSourceTiles ?? 32,
@@ -100,15 +178,14 @@ export class EqualTilesArchive {
       simplify: options.simplify ?? 1,
       maxRequests: options.maxRequests ?? 16,
       cacheVertices: options.cacheVertices ?? 8_000_000,
+      wholeFeatures: options.wholeFeatures ?? false,
     };
-    this.overview = options.overview === false ? false : { minZoom: options.overview?.minZoom ?? 0, layers: options.overview?.layers };
+    this.overviewOption = options.overview;
+    this.overview = false;
     this.layerMaxOrder = options.layerMaxOrder ?? {};
     this.indexPromise = options.index
       ? Promise.resolve(options.index)
-      : fetch(`${this.baseUrl}/index.json`).then((r) => {
-          if (!r.ok) throw new Error(`EqualTiles: ${this.baseUrl}/index.json returned ${r.status}`);
-          return r.json() as Promise<EqualTilesIndex>;
-        });
+      : readIndex(`${this.baseUrl}/index.json`);
     this.indexPromise.catch(() => { /* reported to whoever awaits it */ });
     this.readTile = options.readTile ?? ((face, order, ix, iy) => this.readFromPmtiles(face, order, ix, iy));
   }
@@ -143,7 +220,7 @@ export class EqualTilesArchive {
     if (hit) { this.cache.delete(key); this.cache.set(key, hit); return hit; }
     const c = cellOf(order, npix);
     const keep = layers ? (name: string) => layers.includes(name) : undefined;
-    const p = this.readTile(c.face, order, c.ix, c.iy).then((b) => (b ? projectTile(decodeMlt(b), order, c, keep) : null));
+    const p = this.readTile(c.face, order, c.ix, c.iy).then((b) => (b ? projectTile(decodeVectorTile(b), order, c, keep) : null));
     this.cache.set(key, p);
     p.then((pt) => {
       if (this.cache.get(key) !== p || !pt) return;
@@ -172,16 +249,17 @@ export class EqualTilesArchive {
     const idx = await this.indexPromise;
     const b = tileBounds(z, x, y);
     const order = chooseOrder(z, (b.north + b.south) / 2, idx.minOrder, idx.maxOrder, this.opts.orderOffset);
-    return { order, tiles: coverBounds(order, b) };
+    return { order, tiles: coverBounds(order, this.opts.wholeFeatures ? widen(b, order) : b) };
   }
 
   /** Builds Mercator tile z/x/y as MVT bytes. An empty array means nothing to draw. */
   async mercatorTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
     const { order, tiles } = await this.plan(z, x, y);
     const idx = await this.index();
-    const overview = z < idx.minOrder + 2;
-    if (overview && (!this.overview || z < this.overview.minZoom)) return new Uint8Array(0);
-    if (!overview && tiles.length > this.opts.maxSourceTiles) return new Uint8Array(0);
+    this.overview = resolveOverview(this.overviewOption, idx.minOrder);
+    const overview = z < idx.minOrder + 2 && !!this.overview;
+    if (overview && this.overview && z < this.overview.minZoom) return new Uint8Array(0);
+    if (!overview && (tiles.length > this.opts.maxSourceTiles || z < idx.minOrder + 1)) return new Uint8Array(0);
     // Layers capped below the chosen order are read from coarser tiles.
     const capped = new Map<number, Set<string>>();
     for (const [name, max] of Object.entries(this.layerMaxOrder)) {
@@ -205,6 +283,18 @@ export class EqualTilesArchive {
     return encodeMvt([...layers].map(([name, features]) => ({ name, extent: this.opts.extent, features: overview ? mergePolygons(features) : features })));
   }
 
+  /** One source tile decoded, cached briefly (neighbouring grid tiles read the same ones). */
+  private decodedTile(face: number, order: number, ix: number, iy: number): Promise<SourceLayer[] | null> {
+    const key = `${face}/${order}/${ix}/${iy}`;
+    const hit = this.decoded.get(key);
+    if (hit) { this.decoded.delete(key); this.decoded.set(key, hit); return hit; }
+    const p = this.readTile(face, order, ix, iy).then((b) => (b ? decodeVectorTile(b) : null));
+    p.catch(() => this.decoded.delete(key));
+    this.decoded.set(key, p);
+    while (this.decoded.size > 64) this.decoded.delete(this.decoded.keys().next().value!);
+    return p;
+  }
+
   /** Grid tile z/x/y of the HEALPix CRS (see healpix-crs.ts) as MVT bytes: the EqualTiles tile with y turned over. */
   async healpixTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
     const idx = await this.index();
@@ -212,14 +302,28 @@ export class EqualTilesArchive {
     if (z >= finest) {
       const t = gridToTile(z, x, y);
       if (!t) return new Uint8Array(0);
-      const raw = await this.readTile(t.face, t.order, t.ix, t.iy);
-      signal?.throwIfAborted();
-      const layers = raw ? flipLayers(decodeMlt(raw)) : [];
+      let layers: MvtLayer[];
+      if (!this.opts.wholeFeatures) {
+        const raw = await this.readTile(t.face, t.order, t.ix, t.iy);
+        signal?.throwIfAborted();
+        layers = raw ? flipLayers(decodeVectorTile(raw)) : [];
+      } else {
+        // The tile and its neighbours on the same face; what reaches into this tile is kept, clipped.
+        const n = 2 ** t.order, parts: { dx: number; dy: number; layers: SourceLayer[] | null }[] = [];
+        await Promise.all([-1, 0, 1].flatMap((dy) => [-1, 0, 1].map(async (dx) => {
+          const ix = t.ix + dx, iy = t.iy + dy;
+          if (ix < 0 || iy < 0 || ix >= n || iy >= n) return;
+          parts.push({ dx, dy, layers: await this.decodedTile(t.face, t.order, ix, iy) });
+        })));
+        signal?.throwIfAborted();
+        layers = gatherNeighbours(parts, this.opts.buffer);
+      }
       layers.push(faceLayer([{ face: t.face, a: 0, b: 0 }], 1));
       return encodeMvt(layers);
     }
     // Overview: the m x m grid tiles of the coarsest order under this one, shrunk into it. Grid tiles
     // above order 0 (z < 3) span several faces; the grid takes care of that.
+    this.overview = resolveOverview(this.overviewOption, (await this.index()).minOrder);
     if (!this.overview || z < this.overview.minZoom) return new Uint8Array(0);
     const m = 2 ** (finest - z);
     const keep = this.overview.layers;
@@ -229,7 +333,7 @@ export class EqualTilesArchive {
       const t = gridToTile(finest, x * m + a, y * m + b);
       if (!t) continue;
       cells.push({ face: t.face, a, b });
-      jobs.push(this.readTile(t.face, t.order, t.ix, t.iy).then((raw) => (raw ? { a, b, layers: flipLayers(decodeMlt(raw).filter((l) => !keep || keep.includes(l.name))) } : null)));
+      jobs.push(this.readTile(t.face, t.order, t.ix, t.iy).then((raw) => (raw ? { a, b, layers: flipLayers(decodeVectorTile(raw).filter((l) => !keep || keep.includes(l.name))) } : null)));
     }
     const children = await Promise.all(jobs);
     signal?.throwIfAborted();
@@ -248,6 +352,49 @@ export class EqualTilesArchive {
     if (cells.length) out.push(faceLayer(cells, m));
     return encodeMvt(out);
   }
+}
+
+/**
+ * Joins a grid tile and its same-face neighbours (dx, dy in face cells, y up) into the grid tile's
+ * own y-down coordinates, clipped to the tile plus `buffer`. Points are kept only from the tile itself.
+ */
+function gatherNeighbours(parts: { dx: number; dy: number; layers: SourceLayer[] | null }[], buffer: number): MvtLayer[] {
+  const out = new Map<string, MvtLayer>();
+  for (const p of parts) {
+    if (!p.layers) continue;
+    for (const l of flipLayers(p.layers)) {
+      const E = l.extent, ox = p.dx * E, oy = -p.dy * E, min = -buffer, max = E + buffer;
+      let o = out.get(l.name);
+      if (!o) { o = { name: l.name, extent: E, features: [] }; out.set(l.name, o); }
+      for (const f of l.features) {
+        if (f.type === 1) { if (p.dx === 0 && p.dy === 0) o.features.push(f); continue; }
+        const moved = f.geometry.map((part) => part.map(([x, y]) => [x + ox, y + oy] as [number, number]));
+        // Quick reject: nothing within reach of this tile.
+        if (moved.every((part) => part.every(([x, y]) => x < min || x > max || y < min || y > max)) && !(p.dx === 0 && p.dy === 0)) {
+          const xs = moved.flat().map((q) => q[0]), ys = moved.flat().map((q) => q[1]);
+          if (Math.max(...xs) < min || Math.min(...xs) > max || Math.max(...ys) < min || Math.min(...ys) > max) continue;
+        }
+        const geometry: [number, number][][] = [];
+        if (f.type === 2) for (const part of moved) for (const piece of clipLine(part, min, max)) { const d = piece.map(([x, y]) => [Math.round(x), Math.round(y)] as [number, number]); if (d.length > 1) geometry.push(d); }
+        else {
+          // Rings in order: outer (positive area), then its holes. A hole whose outer ring is gone goes too.
+          let outerKept = false;
+          for (const ring of moved) {
+            let a = 0;
+            for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) a += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+            const isOuter = a > 0;
+            if (!isOuter && !outerKept) continue;
+            const c = clipRing(ring, min, max).map(([x, y]) => [Math.round(x), Math.round(y)] as [number, number]);
+            const kept = c.length >= 3;
+            if (isOuter) outerKept = kept;
+            if (kept) geometry.push(c);
+          }
+        }
+        if (geometry.length) o.features.push({ ...f, geometry });
+      }
+    }
+  }
+  return [...out.values()].filter((l) => l.features.length);
 }
 
 /**

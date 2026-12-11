@@ -102,7 +102,9 @@ new Map({
 |---|---|---|
 | `layerMaxOrder` | `{}` | Deepest HEALPix order that holds each layer. A bundle may stop storing a layer at some order and expect readers to take it from the parent tiles; deeper zooms then read that layer from the coarser tiles. |
 | `orderOffset` | `0` | Shift the HEALPix order used for each zoom. `+1` reads tiles twice as fine (4x as many). |
-| `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty. |
+| `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty, except Mercator z = minOrder + 1, drawn straight from the coarsest tiles. Bundles that start finer than order 6 (the building bundles start at 12) never get an overview. |
+| `wholeFeatures` | `false` | The bundle keeps each feature whole in the tile that holds its centroid, so features reach into neighbouring tiles. Each output tile then also reads the neighbours and clips what reaches in. Set it for the building bundles. |
+| `bundles` | `{}` | Options for one bundle, by its URL, over the options above: `{ "https://…/osm-world-buildings": { wholeFeatures: true } }`. |
 | `simplify` | `1` | Douglas–Peucker tolerance in output units (extent 4096). Rings smaller than its square are dropped. |
 | `maxSourceTiles` | `32` | Inside the bundle's range: if one Mercator tile would need more EqualTiles tiles than this, return an empty tile. |
 | `maxRequests` | `16` | HTTP range requests in flight per archive. |
@@ -112,6 +114,28 @@ new Map({
 | `scheme` | `"equaltiles"` | The protocol name used in URLs. |
 | `workers` | `1` | Web Workers that fetch, decode, reproject and encode. `0` does the work on the calling thread (the default in Node). Neighbouring tiles go to the same worker so they share its cache. |
 | `createWorker` | bundled | Makes one worker. The package ships its worker inlined (a Blob URL); pass your own if a Content Security Policy forbids that. |
+
+## Buildings
+
+The EqualTiles building bundles hold one layer, `buildings`, with `height` and `min_height` in
+metres where known. They have only order 12, so they start at Mercator z13 (HEALPix grid z15).
+
+| bundle | format | URL |
+|---|---|---|
+| OpenStreetMap | MVT | `https://tiles.equaltiles.org/osm-world-buildings` |
+| Overture Maps (2.5 billion) | MLT | `https://huggingface.co/datasets/KenjiYoshida/equaltiles-overture-buildings/resolve/main/world` |
+
+MLT and MVT tiles are both read (the format is told from the bytes), and `index.json` is read also
+when it is stored gzip-compressed. Each building is stored whole in the tile holding its centroid, so
+set `wholeFeatures` for these bundles:
+
+```ts
+const buildings = "https://tiles.equaltiles.org/osm-world-buildings";
+const protocol = new Protocol({ layerMaxOrder: { earth: 9 }, bundles: { [buildings]: { wholeFeatures: true } } });
+// style: { type: "vector", url: `equaltiles://${buildings}` } and a fill-extrusion layer on "buildings"
+```
+
+The example takes `?buildings=osm` (default), `?buildings=overture`, a bundle URL, or `?buildings=none`.
 
 ## How a zoom picks a HEALPix order
 

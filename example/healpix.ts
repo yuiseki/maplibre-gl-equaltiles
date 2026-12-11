@@ -3,19 +3,19 @@ import { addProjection, addProtocol, Map as MaplibreMap, NavigationControl, setW
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { healpixCrs, Protocol } from "../src/index.ts";
-import { equalTilesStyle } from "./style.ts";
+import { buildingsBundle, equalTilesStyle } from "./style.ts";
 
 setWorkerUrl(workerUrl);
 addProjection(healpixCrs("custom:healpix"));
-const protocol = new Protocol({ overview: { layers: ["earth"] } });
-addProtocol("equaltiles-healpix", protocol.healpix);
-
 const params = new URLSearchParams(location.search);
 const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";
+const buildings = buildingsBundle(params);
+const protocol = new Protocol({ overview: { layers: ["earth"] }, ...(buildings ? { bundles: { [buildings]: { wholeFeatures: true } } } : {}) });
+addProtocol("equaltiles-healpix", protocol.healpix);
 
 // Same layers as the Mercator example. "earth" stops at order 9 (grid zoom 12) in the OSM bundle,
 // so it gets its own source with maxzoom 12 and MapLibre overzooms it.
-const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`);
+const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`, buildings && `equaltiles-healpix://${buildings}`);
 style.projection = { type: "custom:healpix" } as never;
 style.sources.earth = { type: "vector", tiles: [`equaltiles-healpix://${bundle}/{z}/{x}/{y}`], minzoom: 0, maxzoom: 12 };
 for (const l of style.layers) if (l.id === "earth") (l as { source: string }).source = "earth";

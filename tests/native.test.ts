@@ -3,7 +3,7 @@ import { PbfReader } from "pbf";
 import { VectorTile } from "@mapbox/vector-tile";
 import { describe, expect, it } from "vitest";
 import { EqualTilesArchive, type EqualTilesIndex } from "../src/archive.ts";
-import { lonLatToPlane } from "../src/healpix-crs.ts";
+import { gridToTile, lonLatToPlane } from "../src/healpix-crs.ts";
 import { flipLayers } from "../src/native.ts";
 import { Protocol } from "../src/protocol.ts";
 import { cellOf, lonLatToNest, lonLatToXYF } from "../src/vendor/healpix.ts";
@@ -131,5 +131,37 @@ describe("healpix layer", () => {
     let total = 0;
     for (let i = 0; i < l0.length; i++) for (const r of l0.feature(i).loadGeometry()) total += area(r);
     expect(total).toBeCloseTo((12 / 64) * 4096 * 4096, -3);
+  });
+});
+
+describe("wholeFeatures", () => {
+  // A building stored in the tile to the west (ix - 1) whose footprint runs 104 units into this tile.
+  const bindex: EqualTilesIndex = { minOrder: 12, maxOrder: 12, layers: ["buildings"], faces: index.faces };
+  const pick = () => { for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) if (gridToTile(3, x, y)) return [x * 4096 + 2000, y * 4096 + 2000]; throw new Error(); };
+  const [gx, gy] = pick();
+  const t = gridToTile(15, gx, gy)!;
+  const make = (wholeFeatures: boolean) => new EqualTilesArchive("https://example.test/bld", {
+    index: bindex, wholeFeatures,
+    readTile: async (face, o, ix, iy) => face === t.face && o === 12 && ix === t.ix - 1 && iy === t.iy
+      ? encodeTile([{ name: "buildings", extent: 4096, features: [{ geometry: { type: "Polygon", coordinates: [[[4000, 1000], [4200, 1000], [4200, 1200], [4000, 1200]]] }, properties: { height: 20 } }] }])
+      : undefined,
+  });
+  const buildings = async (wholeFeatures: boolean) => {
+    const p = new Protocol({ workers: 0 });
+    p.add(make(wholeFeatures));
+    const { data } = await p.healpix({ url: `equaltiles-healpix://https://example.test/bld/15/${gx}/${gy}` });
+    return new VectorTile(new PbfReader(new Uint8Array(data as ArrayBuffer))).layers.buildings;
+  };
+  it("draws the part of a neighbour's building that reaches into the tile, clipped to the buffer", async () => {
+    const l = await buildings(true);
+    expect(l.length).toBe(1);
+    const ring = l.feature(0).loadGeometry()[0];
+    expect(Math.min(...ring.map((p) => p.x))).toBe(-64);
+    expect(Math.max(...ring.map((p) => p.x))).toBe(104);
+    expect(Math.min(...ring.map((p) => p.y))).toBe(4096 - 1200);
+    expect(l.feature(0).properties.height).toBe(20);
+  });
+  it("leaves it out without the option", async () => {
+    expect(await buildings(false)).toBeUndefined();
   });
 });

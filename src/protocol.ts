@@ -1,5 +1,5 @@
 /** maplibregl.addProtocol handler: equaltiles://<bundle url>[/{z}/{x}/{y}] */
-import type { ArchiveOptions, EqualTilesArchive } from "./archive.js";
+import { resolveOverview, type ArchiveOptions, type EqualTilesArchive } from "./archive.js";
 import { LocalBackend, WorkerBackend, type Backend, type WorkerLike } from "./backend.js";
 import { GRID_ZOOM_OFFSET } from "./healpix-crs.js";
 
@@ -48,6 +48,11 @@ export class Protocol {
     }
   }
 
+  /** The options that apply to one bundle (its `bundles` entry over the general ones). */
+  optionsFor(base: string): Omit<ArchiveOptions, "readTile" | "index"> {
+    return { ...this.archiveOptions, ...(this.archiveOptions.bundles?.[base] ?? {}) };
+  }
+
   /** Adds an archive made elsewhere (for example with a custom tile reader). Only without workers. */
   add(archive: EqualTilesArchive): void {
     if (!this.local) throw new Error("EqualTiles: add() works only with workers: 0");
@@ -87,7 +92,7 @@ export class Protocol {
         tilejson: "3.0.0",
         tiles: [`${prefix}${base}/{z}/{x}/{y}`],
         // With overviews the grid goes down to its z0 tile (8 x 8 faces).
-        minzoom: this.archiveOptions.overview === false ? idx.minOrder + GRID_ZOOM_OFFSET : Math.min(idx.minOrder + GRID_ZOOM_OFFSET, this.archiveOptions.overview?.minZoom ?? 0),
+        minzoom: minZoomOf(resolveOverview(this.optionsFor(base).overview, idx.minOrder), idx.minOrder + GRID_ZOOM_OFFSET),
         maxzoom: idx.maxOrder + GRID_ZOOM_OFFSET,
         attribution: idx.attribution,
         vector_layers: (idx.layers ?? []).map((id) => ({ id, fields: {} })),
@@ -102,10 +107,15 @@ export class Protocol {
     return {
       tilejson: "3.0.0",
       tiles: [`${this.scheme}://${base}/{z}/{x}/{y}`],
-      minzoom: this.archiveOptions.overview === false ? idx.minOrder + 2 : Math.min(idx.minOrder + 2, this.archiveOptions.overview?.minZoom ?? 0),
+      minzoom: minZoomOf(resolveOverview(this.optionsFor(base).overview, idx.minOrder), idx.minOrder + 1),
       maxzoom: idx.maxOrder + 3,
       attribution: idx.attribution,
       vector_layers: (idx.layers ?? []).map((id) => ({ id, fields: {} })),
     };
   }
+}
+
+/** TileJSON minzoom: the overview's, or else the first zoom the bundle draws by itself. */
+function minZoomOf(overview: ReturnType<typeof resolveOverview>, own: number): number {
+  return overview ? Math.min(own, overview.minZoom) : own;
 }
