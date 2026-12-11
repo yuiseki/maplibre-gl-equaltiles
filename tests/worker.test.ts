@@ -66,7 +66,9 @@ describe("WorkerBackend", () => {
     const p = new Protocol({ workers: 1, createWorker: () => fakeWorker(gate, log) });
     const ac = new AbortController();
     const req = p.tile({ url: `equaltiles://${BASE}/12/3638/1612` }, ac);
-    await new Promise((r) => setTimeout(r, 5));
+    // Abort once the worker has the request (a fixed wait was too short on a slow CI runner).
+    for (let i = 0; i < 1000 && !log.some((m) => m.type === "tile"); i++) await new Promise((r) => setTimeout(r, 1));
+    expect(log.some((m) => m.type === "tile")).toBe(true);
     ac.abort();
     open();
     await expect(req).rejects.toMatchObject({ name: "AbortError" });
