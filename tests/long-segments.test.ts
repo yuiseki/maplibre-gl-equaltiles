@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { projectTile, type SourceLayer } from "../src/projected.ts";
+import { projectTile, projectedPart, type SourceLayer } from "../src/projected.ts";
 import { xyfToLonLat } from "../src/vendor/healpix.ts";
 
 // The OSM base bundle cuts polygons at tile edges with straight lines in face coordinates, and
@@ -44,7 +44,7 @@ describe("projectTile follows long segments in face coordinates", () => {
   it("keeps a long segment along a tile edge on the edge", () => {
     const layers: SourceLayer[] = [{ name: "water", extent: E, features: [{ type: 1, parts: [[{ x: E, y: 0 }, { x: E, y: 3641 }]], properties: {} }] }];
     const pt = projectTile(layers, order, cell);
-    const part = pt.layers[0].features[0].parts[0];
+    const part = projectedPart(pt.layers[0], 0);
     for (let y = 100; y < 3641; y += 100) expect(distToPolyline(part, rel(pt, E, y))).toBeLessThan(tol);
   });
 
@@ -54,7 +54,7 @@ describe("projectTile follows long segments in face coordinates", () => {
     const ring = [{ x: E, y: 0 }, { x: E, y: 3641 }, { x: 3000, y: 3000 }, { x: E, y: 2061 }, { x: E, y: 1702 }, { x: 3000, y: 1000 }];
     const layers: SourceLayer[] = [{ name: "water", extent: E, features: [{ type: 2, parts: [ring], properties: {} }] }];
     const pt = projectTile(layers, order, cell);
-    const a = pt.layers[0].features[0].parts[0];
+    const a = projectedPart(pt.layers[0], 0);
     // the first stretch (0 -> 3641) must pass through the bridge's ends
     const firstStretchEnd = (() => { for (let i = 0; i < a.length; i += 2) if (Math.hypot(a[i] - rel(pt, E, 3641)[0], a[i + 1] - rel(pt, E, 3641)[1]) < tol) return i + 2; return a.length; })();
     const stretch = a.slice(0, firstStretchEnd);
@@ -64,6 +64,6 @@ describe("projectTile follows long segments in face coordinates", () => {
 
   it("adds no points to short segments", () => {
     const short: SourceLayer[] = [{ name: "water", extent: E, features: [{ type: 1, parts: [[{ x: 100, y: 100 }, { x: 120, y: 140 }]], properties: {} }] }];
-    expect(projectTile(short, order, cell).layers[0].features[0].parts[0].length).toBe(4);
+    expect(projectedPart(projectTile(short, order, cell).layers[0], 0).length).toBe(4);
   });
 });

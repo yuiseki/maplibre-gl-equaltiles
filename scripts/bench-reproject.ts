@@ -152,12 +152,12 @@ if (process.env.HASHES) {
   }
 }
 
-function addProfile(p: { nodes: { id: number; callFrame: { functionName: string; url: string; lineNumber: number }; }[]; samples: number[]; timeDeltas: number[] }) {
+function addProfile(p: { nodes: { id: number; callFrame: { functionName: string; url: string; lineNumber: number }; }[]; samples?: number[]; timeDeltas?: number[] }) {
   const byId = new Map(p.nodes.map((n) => [n.id, n]));
-  p.samples.forEach((id, i) => {
+  (p.samples ?? []).forEach((id, i) => {
     const cf = byId.get(id)!.callFrame;
     const k = `${cf.functionName || "(anonymous)"} ${cf.url.replace(/^.*\//, "")}:${cf.lineNumber + 1}`;
-    self.set(k, (self.get(k) ?? 0) + (p.timeDeltas[i] ?? 0) / 1000);
+    self.set(k, (self.get(k) ?? 0) + (p.timeDeltas?.[i] ?? 0) / 1000);
   });
 }
 if (session) {

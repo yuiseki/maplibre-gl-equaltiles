@@ -13,29 +13,55 @@ export interface MvtFeature {
   properties: Record<string, PropValue>;
 }
 
+/** An MvtFeature whose parts are flat x, y pairs (as the Mercator path makes them). */
+export interface FlatMvtFeature {
+  id?: number;
+  type: 1 | 2 | 3;
+  geometry: Int32Array[];
+  properties: Record<string, PropValue>;
+}
+
 export interface MvtLayer {
   name: string;
   extent: number;
   features: MvtFeature[];
 }
 
+/** What encodeMvt takes: features with either kind of parts. */
+export interface EncodableLayer {
+  name: string;
+  extent: number;
+  features: (MvtFeature | FlatMvtFeature)[];
+}
+
 const zig = (n: number) => (n << 1) ^ (n >> 31);
 
-function geometryCommands(f: MvtFeature): number[] {
+function geometryCommands(f: MvtFeature | FlatMvtFeature): number[] {
   const out: number[] = [];
   let x = 0, y = 0;
-  const moveTo = (p: [number, number]) => { out.push(zig(p[0] - x), zig(p[1] - y)); x = p[0]; y = p[1]; };
+  const moveTo = (px: number, py: number) => { out.push(zig(px - x), zig(py - y)); x = px; y = py; };
   if (f.type === MVT_POINT) {
-    const pts = f.geometry.flat();
-    out.push((pts.length << 3) | 1);
-    for (const p of pts) moveTo(p);
+    let count = 0;
+    for (const part of f.geometry) count += part instanceof Int32Array ? part.length >> 1 : part.length;
+    out.push((count << 3) | 1);
+    for (const part of f.geometry) {
+      if (part instanceof Int32Array) for (let i = 0; i < part.length; i += 2) moveTo(part[i], part[i + 1]);
+      else for (const p of part) moveTo(p[0], p[1]);
+    }
     return out;
   }
   for (const part of f.geometry) {
     out.push((1 << 3) | 1);
-    moveTo(part[0]);
-    out.push(((part.length - 1) << 3) | 2);
-    for (let i = 1; i < part.length; i++) moveTo(part[i]);
+    if (part instanceof Int32Array) {
+      const n = part.length >> 1;
+      moveTo(part[0], part[1]);
+      out.push(((n - 1) << 3) | 2);
+      for (let i = 1; i < n; i++) moveTo(part[2 * i], part[2 * i + 1]);
+    } else {
+      moveTo(part[0][0], part[0][1]);
+      out.push(((part.length - 1) << 3) | 2);
+      for (let i = 1; i < part.length; i++) moveTo(part[i][0], part[i][1]);
+    }
     if (f.type === MVT_POLYGON) out.push((1 << 3) | 7);
   }
   return out;
@@ -50,7 +76,7 @@ function writeValue(v: PropValue, pbf: PbfWriter): void {
   } else pbf.writeDoubleField(3, v);
 }
 
-function writeLayer(layer: MvtLayer, pbf: PbfWriter): void {
+function writeLayer(layer: EncodableLayer, pbf: PbfWriter): void {
   pbf.writeVarintField(15, 2);
   pbf.writeStringField(1, layer.name);
   const keys: string[] = [], keyIdx = new Map<string, number>();
@@ -83,7 +109,7 @@ function writeLayer(layer: MvtLayer, pbf: PbfWriter): void {
   pbf.writeVarintField(5, layer.extent);
 }
 
-export function encodeMvt(layers: MvtLayer[]): Uint8Array {
+export function encodeMvt(layers: EncodableLayer[]): Uint8Array {
   const pbf = new PbfWriter();
   for (const layer of layers) if (layer.features.length) pbf.writeMessage(3, writeLayer, layer);
   return pbf.finish();

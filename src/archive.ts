@@ -7,11 +7,13 @@ import { VectorTile } from "@mapbox/vector-tile";
 import { PbfReader } from "pbf";
 import { chooseOrder, coverBounds } from "./cover.js";
 import { tileBounds, type LonLatBounds } from "./mercator.js";
-import { encodeMvt, type MvtFeature, type MvtLayer } from "./mvt.js";
+import { encodeMvt, type FlatMvtFeature, type MvtFeature, type MvtLayer } from "./mvt.js";
+import { ringAreaFlat } from "./flatgeom.js";
 import { mergePolygons, projectTile, renderTile, type ProjectedTile, type SourceLayer } from "./projected.js";
 import { cellOf } from "./vendor/healpix.js";
 import { GRID_ZOOM_OFFSET, gridToTile } from "./healpix-crs.js";
 import { flipLayers } from "./native.js";
+import { decodeMltFlat, decodeMvtFlat, type FlatLayer } from "./flat.js";
 import { simplifyLine, simplifyRing } from "./simplify.js";
 import { clipLine, clipRing } from "./clip.js";
 
@@ -155,24 +157,34 @@ export function decodeVectorTile(bytes: Uint8Array): SourceLayer[] {
   return isMlt(bytes) ? decodeMlt(bytes) : decodeMvt(bytes);
 }
 
+/** Decodes an EqualTiles tile, MLT or MVT, into the flat form used inside (see flat.ts). */
+export function decodeFlat(bytes: Uint8Array): FlatLayer[] {
+  if (bytes.length === 0) return [];
+  return isMlt(bytes) ? decodeMltFlat(bytes) : decodeMvtFlat(bytes);
+}
+
 /**
  * Polygons whose outer ring is smaller than `minArea` (output units squared) are dropped, with their
  * holes; other features are kept as they are.
  */
-export function dropSmallPolygons(features: MvtFeature[], minArea: number): MvtFeature[] {
-  const out: MvtFeature[] = [];
+export function dropSmallPolygons<F extends MvtFeature | FlatMvtFeature>(features: F[], minArea: number): F[] {
+  const out: F[] = [];
   for (const f of features) {
     if (f.type !== 3) { out.push(f); continue; }
-    const geometry: [number, number][][] = [];
+    const geometry: F["geometry"][number][] = [];
     let keep = false;
     for (const ring of f.geometry) {
-      let a = 0;
-      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) a += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
-      a /= 2;
+      let a: number;
+      if (ring instanceof Int32Array) a = ringAreaFlat(ring);
+      else {
+        a = 0;
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) a += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+        a /= 2;
+      }
       if (a > 0) keep = a >= minArea; // an outer ring (positive in y-down MVT coordinates)
       if (keep) geometry.push(ring);
     }
-    if (geometry.length) out.push({ ...f, geometry });
+    if (geometry.length) out.push({ ...f, geometry } as F);
   }
   return out;
 }
@@ -298,7 +310,7 @@ export class EqualTilesArchive {
     this.reading.set(key, read);
     const unread = () => { if (this.reading.get(key) === read) this.reading.delete(key); };
     read.then(unread, unread);
-    const p = read.then((b) => (b ? projectTile(decodeVectorTile(b), order, c, keep) : null));
+    const p = read.then((b) => (b ? projectTile(decodeFlat(b), order, c, keep) : null));
     this.cache.set(key, p);
     p.then((pt) => {
       if (this.cache.get(key) !== p || !pt) return;
@@ -443,7 +455,7 @@ export class EqualTilesArchive {
     if (fetched) void Promise.all(passes.flatMap((p) => p.tiles.map((t) => this.readDone(p.order, t, p.layers)))).then(fetched);
     const projected = await Promise.all(pending);
     signal?.throwIfAborted();
-    const layers = new Map<string, MvtFeature[]>();
+    const layers = new Map<string, FlatMvtFeature[]>();
     const target = { z, x, y, extent: this.opts.extent, buffer: this.opts.buffer, simplify: this.opts.simplify };
     for (const list of projected) for (const pt of list) if (pt) renderTile(pt, target, layers);
     // Floor layers: large polygons only (area in output units: (extent / 512 px)^2 per square pixel).

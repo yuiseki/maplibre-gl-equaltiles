@@ -3,11 +3,11 @@
  * Mercator tiles. One EqualTiles tile feeds several Mercator tiles (and several zooms), so the
  * HEALPix -> lon/lat -> Mercator step runs once per source vertex instead of once per output tile.
  */
-import { clipLine, clipRing, type Pt } from "./clip.js";
-import { simplifyLine, simplifyRing } from "./simplify.js";
 import { MAX_MERCATOR_LAT } from "./mercator.js";
-import { MVT_LINESTRING, MVT_POINT, MVT_POLYGON, type MvtFeature, type PropValue } from "./mvt.js";
+import { MVT_LINESTRING, MVT_POINT, MVT_POLYGON, type FlatMvtFeature, type MvtFeature, type PropValue } from "./mvt.js";
 import { xyfToLoc, type HpxCell } from "./vendor/healpix.js";
+import { toFlat, type FlatLayer } from "./flat.js";
+import { Pairs, clipLineFlat, clipRingFlat, dedupeRoundedFlat, ringAreaFlat, simplifyLineFlat, simplifyRingFlat } from "./flatgeom.js";
 
 /** A decoded source feature: integer coordinates in the EqualTiles tile (y up), parts as MLT gives them. */
 export interface SourceFeature {
@@ -24,16 +24,24 @@ export interface SourceLayer {
   features: SourceFeature[];
 }
 
-export interface ProjectedFeature {
-  id?: number;
-  type: 1 | 2 | 3;
-  /** Per part: x, y pairs in units of 1/2^order of the Mercator world, relative to the tile anchor. */
-  parts: Float32Array[];
+export interface ProjectedLayer {
+  name: string;
+  features: { id?: number; type: 1 | 2 | 3; properties: Record<string, PropValue> }[];
+  /** Feature i has parts featureStart[i] .. featureStart[i + 1] - 1. Points: one part per point. */
+  featureStart: Uint32Array;
+  /** Part p has vertices partStart[p] .. partStart[p + 1] - 1. */
+  partStart: Uint32Array;
+  /** Vertex v at (coords[2v], coords[2v + 1]): in units of 1/2^order of the Mercator world, relative to the tile anchor. */
+  coords: Float32Array;
   /** Per part: [minX, minY, maxX, maxY] in the same units. */
   bbox: Float32Array;
   /** Polygons: per part, 1 for an outer ring, 0 for a hole. */
-  outer?: Uint8Array;
-  properties: Record<string, PropValue>;
+  outer: Uint8Array;
+}
+
+/** Vertices of part `p` of a projected layer, as x, y pairs (a view). */
+export function projectedPart(l: ProjectedLayer, p: number): Float32Array {
+  return l.coords.subarray(2 * l.partStart[p], 2 * l.partStart[p + 1]);
 }
 
 export interface ProjectedTile {
@@ -44,7 +52,7 @@ export interface ProjectedTile {
   /** Extent of all parts, relative units. */
   minX: number;
   maxX: number;
-  layers: { name: string; features: ProjectedFeature[] }[];
+  layers: ProjectedLayer[];
   vertices: number;
 }
 
@@ -65,15 +73,15 @@ export interface Target {
  * feature (ids are dropped). At overview zooms one Mercator tile holds tens of thousands of pieces of
  * the same land polygon, cut at EqualTiles tile edges; one feature per piece mostly costs headers.
  */
-export function mergePolygons(features: MvtFeature[]): MvtFeature[] {
-  const out: MvtFeature[] = [];
-  const groups = new Map<string, MvtFeature>();
+export function mergePolygons<F extends MvtFeature | FlatMvtFeature>(features: F[]): F[] {
+  const out: F[] = [];
+  const groups = new Map<string, F>();
   for (const f of features) {
     if (f.type !== MVT_POLYGON) { out.push(f); continue; }
     const key = JSON.stringify(Object.entries(f.properties).sort(([a], [b]) => (a < b ? -1 : 1)));
     const g = groups.get(key);
-    if (g) g.geometry.push(...f.geometry);
-    else { const m = { type: f.type, geometry: [...f.geometry], properties: f.properties }; groups.set(key, m); out.push(m); }
+    if (g) (g.geometry as unknown[]).push(...f.geometry);
+    else { const m = { type: f.type, geometry: [...f.geometry], properties: f.properties } as F; groups.set(key, m); out.push(m); }
   }
   return out;
 }
@@ -117,87 +125,128 @@ export function faceToMercator(face: number, x: number, y: number, out: [number,
 const MAX_SEGMENT = 256;
 
 /** Moves one EqualTiles tile into Mercator. `keep` filters layers by name. */
-export function projectTile(layers: SourceLayer[], order: number, cell: HpxCell, keep?: (name: string) => boolean): ProjectedTile {
+export function projectTile(source: SourceLayer[] | FlatLayer[], order: number, cell: HpxCell, keep?: (name: string) => boolean): ProjectedTile {
+  const layers = isFlat(source) ? source : toFlat(source);
   const n = 2 ** order;
   const m: [number, number] = [0, 0];
   faceToMercator(cell.face, (cell.ix + 0.5) / n, (cell.iy + 0.5) / n, m);
   const ax = m[0], ay = m[1];
   const face = cell.face, ix = cell.ix, iy = cell.iy, invN = 1 / n;
   let vertices = 0, minX = Infinity, maxX = -Infinity;
-  const out: ProjectedTile["layers"] = [];
+  const out: ProjectedLayer[] = [];
   for (const layer of layers) {
     if (keep && !keep(layer.name)) continue;
-    const E = layer.extent;
-    const features: ProjectedFeature[] = [];
-    for (const f of layer.features) {
-      const mvtType = f.type === 0 || f.type === 3 ? MVT_POINT : f.type === 1 || f.type === 4 ? MVT_LINESTRING : f.type === 2 || f.type === 5 ? MVT_POLYGON : 0;
-      if (!mvtType) continue;
-      const srcParts = mvtType === MVT_POINT ? f.parts.flat().map((v) => [v]) : f.parts;
-      const parts: Float32Array[] = [];
-      const bbox = new Float32Array(srcParts.length * 4);
-      const outer = mvtType === MVT_POLYGON ? new Uint8Array(srcParts.length) : undefined;
-      srcParts.forEach((part, pi) => {
-        let len = part.length;
-        // Rings may repeat the first point at the end; drop it.
-        if (mvtType === MVT_POLYGON && len > 1 && part[0].x === part[len - 1].x && part[0].y === part[len - 1].y) len--;
-        // Vertices in Mercator, relative to the anchor. A long segment also gets points along it,
-        // straight in face coordinates: the base bundle cuts polygons at tile edges with straight
-        // face lines and leaves long cuts as one segment, with zero-width bridges back along the
-        // same edge; drawn straight in Mercator (or lon/lat) those open into slivers.
-        const out: number[] = [];
-        let prevX = ax, area = 0;
-        const invE = 1 / E;
-        const put = (sx: number, sy: number) => {
-          faceToMercator(face, (ix + sx * invE) * invN, (iy + sy * invE) * invN, m);
-          let mx = m[0];
-          mx += Math.round(prevX - mx); // keep longitudes continuous (across the antimeridian)
-          prevX = mx;
-          out.push((mx - ax) * n, (m[1] - ay) * n);
-        };
-        const closed = mvtType === MVT_POLYGON;
-        for (let i = 0; i < len; i++) {
-          const v = part[i];
-          put(v.x, v.y);
-          if (outer) { const w = part[(i + len - 1) % len]; area += (w.x - v.x) * (v.y + w.y); }
-          if (mvtType === MVT_POINT || (!closed && i === len - 1)) continue;
-          const w = part[(i + 1) % len];
-          const steps = Math.ceil(Math.max(Math.abs(w.x - v.x), Math.abs(w.y - v.y)) / MAX_SEGMENT);
-          for (let s = 1; s < steps; s++) put(v.x + ((w.x - v.x) * s) / steps, v.y + ((w.y - v.y) * s) / steps);
-        }
-        const a = new Float32Array(out);
-        let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
-        for (let i = 0; i < a.length; i += 2) {
-          const x = a[i], y = a[i + 1];
-          if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
-        }
-        if (outer) outer[pi] = area > 0 ? 1 : 0; // counter-clockwise in source (y up) = outer (SPEC.md)
-        bbox.set([bx0, by0, bx1, by1], pi * 4);
-        if (bx0 < minX) minX = bx0; if (bx1 > maxX) maxX = bx1;
-        parts.push(a);
-        vertices += a.length / 2;
-      });
-      const id = typeof f.id === "bigint" ? (Number.isSafeInteger(Number(f.id)) ? Number(f.id) : undefined) : f.id;
-      features.push({ id, type: mvtType as 1 | 2 | 3, parts, bbox, outer, properties: cleanProps(f.properties) });
+    const E = layer.extent, invE = 1 / E, src = layer.coords, ps = layer.partStart, fs = layer.featureStart;
+    const typeOf = (t: number) => (t === 0 || t === 3 ? MVT_POINT : t === 1 || t === 4 ? MVT_LINESTRING : t === 2 || t === 5 ? MVT_POLYGON : 0);
+    /** Vertices of source part p (without a repeated closing point, for rings). */
+    const lenOf = (p: number, closed: boolean) => {
+      const b = ps[p], len = ps[p + 1] - b;
+      return closed && len > 1 && src[2 * b] === src[2 * (b + len - 1)] && src[2 * b + 1] === src[2 * (b + len - 1) + 1] ? len - 1 : len;
+    };
+    // A long segment also gets points along it, straight in face coordinates: the base bundle cuts
+    // polygons at tile edges with straight face lines and leaves long cuts as one segment, with
+    // zero-width bridges back along the same edge; drawn straight in Mercator (or lon/lat) those open
+    // into slivers.
+    const stepsOf = (b: number, i: number, j: number) => Math.max(1, Math.ceil(Math.max(Math.abs(src[2 * (b + j)] - src[2 * (b + i)]), Math.abs(src[2 * (b + j) + 1] - src[2 * (b + i) + 1])) / MAX_SEGMENT));
+    // First pass: how many parts and vertices come out.
+    let np = 0, nv = 0;
+    for (let fi = 0; fi < layer.features.length; fi++) {
+      const type = typeOf(layer.features[fi].type);
+      if (!type) continue;
+      for (let p = fs[fi]; p < fs[fi + 1]; p++) {
+        if (type === MVT_POINT) { const k = ps[p + 1] - ps[p]; np += k; nv += k; continue; }
+        const closed = type === MVT_POLYGON, len = lenOf(p, closed), b = ps[p];
+        np++; nv += len;
+        for (let i = 0; i < (closed ? len : len - 1); i++) nv += stepsOf(b, i, i + 1 === len ? 0 : i + 1) - 1;
+      }
     }
-    out.push({ name: layer.name, features });
+    const features: ProjectedLayer["features"] = [];
+    const featureStart = new Uint32Array(layer.features.length + 1), partStart = new Uint32Array(np + 1);
+    const coords = new Float32Array(2 * nv), bbox = new Float32Array(4 * np), outer = new Uint8Array(np);
+    let w = 0, q = 0;
+    /** Appends one vertex at source position (sx, sy); returns its x as stored. */
+    let prevX = ax;
+    const put = (sx: number, sy: number) => {
+      faceToMercator(face, (ix + sx * invE) * invN, (iy + sy * invE) * invN, m);
+      let mx = m[0];
+      mx += Math.round(prevX - mx); // keep longitudes continuous (across the antimeridian)
+      prevX = mx;
+      coords[w] = (mx - ax) * n; coords[w + 1] = (m[1] - ay) * n;
+      w += 2;
+    };
+    const closePart = (from: number) => {
+      let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+      for (let i = from; i < w; i += 2) {
+        const x = coords[i], y = coords[i + 1];
+        if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
+      }
+      bbox[4 * q] = bx0; bbox[4 * q + 1] = by0; bbox[4 * q + 2] = bx1; bbox[4 * q + 3] = by1;
+      if (bx0 < minX) minX = bx0; if (bx1 > maxX) maxX = bx1;
+      q++;
+      partStart[q] = w >> 1;
+    };
+    for (let fi = 0; fi < layer.features.length; fi++) {
+      const f = layer.features[fi], type = typeOf(f.type);
+      if (!type) continue;
+      featureStart[features.length] = q;
+      for (let p = fs[fi]; p < fs[fi + 1]; p++) {
+        const b = ps[p];
+        if (type === MVT_POINT) {
+          // Every vertex is a part of its own.
+          for (let v = b; v < ps[p + 1]; v++) { const from = w; prevX = ax; put(src[2 * v], src[2 * v + 1]); closePart(from); }
+          continue;
+        }
+        const closed = type === MVT_POLYGON, len = lenOf(p, closed), from = w;
+        prevX = ax;
+        let area = 0;
+        for (let i = 0; i < len; i++) {
+          const vx = src[2 * (b + i)], vy = src[2 * (b + i) + 1];
+          put(vx, vy);
+          if (closed) { const k = b + (i === 0 ? len - 1 : i - 1); area += (src[2 * k] - vx) * (vy + src[2 * k + 1]); }
+          if (!closed && i === len - 1) continue;
+          const j = i + 1 === len ? 0 : i + 1, wx = src[2 * (b + j)], wy = src[2 * (b + j) + 1];
+          const steps = stepsOf(b, i, j);
+          for (let s = 1; s < steps; s++) put(vx + ((wx - vx) * s) / steps, vy + ((wy - vy) * s) / steps);
+        }
+        if (closed) outer[q] = area > 0 ? 1 : 0; // counter-clockwise in source (y up) = outer (SPEC.md)
+        closePart(from);
+      }
+      const id = typeof f.id === "bigint" ? (Number.isSafeInteger(Number(f.id)) ? Number(f.id) : undefined) : f.id;
+      features.push({ id, type: type as 1 | 2 | 3, properties: cleanProps(f.properties) });
+    }
+    featureStart[features.length] = q;
+    vertices += nv;
+    out.push({ name: layer.name, features, featureStart: featureStart.subarray(0, features.length + 1), partStart, coords, bbox, outer });
   }
   return { order, ax, ay, minX, maxX, layers: out, vertices };
 }
 
-/** Converts a part to rounded output coordinates, dropping repeated points. */
-function toOutput(a: Float32Array, A: number, B: number, S: number, closed: boolean): Pt[] {
-  const out: Pt[] = [];
+const isFlat = (layers: SourceLayer[] | FlatLayer[]): layers is FlatLayer[] => layers.length > 0 && "coords" in layers[0];
+
+// Buffers reused by renderTile.
+const outBuf = new Pairs(new Int32Array(1 << 12)), roundBuf = new Pairs(new Int32Array(1 << 12)), simpBuf = new Pairs(new Int32Array(1 << 12));
+
+/** Rounds part vertices from .. to - 1 into output coordinates in `out`, dropping repeated points. */
+function toOutput(c: Float32Array, from: number, to: number, A: number, B: number, S: number, closed: boolean, out: Pairs<Int32Array>): Pairs<Int32Array> {
+  out.clear();
   let lx = NaN, ly = NaN;
-  for (let i = 0; i < a.length; i += 2) {
-    const x = Math.round(A + a[i] * S), y = Math.round(B + a[i + 1] * S);
-    if (x !== lx || y !== ly) { out.push([x, y]); lx = x; ly = y; }
+  for (let i = from; i < to; i++) {
+    const x = Math.round(A + c[2 * i] * S), y = Math.round(B + c[2 * i + 1] * S);
+    if (x !== lx || y !== ly) { out.push(x, y); lx = x; ly = y; }
   }
-  if (closed && out.length > 1 && out[0][0] === lx && out[0][1] === ly) out.pop();
+  if (closed && out.n > 1 && out.x(0) === lx && out.y(0) === ly) out.n--;
   return out;
 }
 
+/** A ring's pairs reversed, as a new array. */
+function reversed(r: Pairs<Int32Array>): Int32Array {
+  const a = new Int32Array(2 * r.n);
+  for (let i = 0, j = r.n - 1; i < r.n; i++, j--) { a[2 * i] = r.a[2 * j]; a[2 * i + 1] = r.a[2 * j + 1]; }
+  return a;
+}
+
 /** Cuts the part of a projected tile that falls in Mercator tile `t`, appending to `out` per layer. */
-export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, MvtFeature[]> = new Map()): Map<string, MvtFeature[]> {
+export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, FlatMvtFeature[]> = new Map()): Map<string, FlatMvtFeature[]> {
   const N = 2 ** t.z;
   const S = (t.extent * N) / 2 ** pt.order; // output units per relative unit
   const min = -t.buffer, max = t.extent + t.buffer;
@@ -209,44 +258,47 @@ export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, MvtFea
     if (A + pt.maxX * S < min || A + pt.minX * S > max) continue;
     // Each output unit is (min..max) in relative units: (v - A) / S.
     const r0 = (min - A) / S, r1 = (max - A) / S, s0 = (min - B) / S, s1 = (max - B) / S;
-    const inside = (bb: Float32Array, i: number) => bb[i * 4] >= r0 && bb[i * 4 + 2] <= r1 && bb[i * 4 + 1] >= s0 && bb[i * 4 + 3] <= s1;
-    const misses = (bb: Float32Array, i: number) => bb[i * 4 + 2] < r0 || bb[i * 4] > r1 || bb[i * 4 + 3] < s0 || bb[i * 4 + 1] > s1;
     for (const layer of pt.layers) {
-      const list: MvtFeature[] = [];
-      for (const f of layer.features) {
-        const geometry: Pt[][] = [];
+      const bb = layer.bbox, c = layer.coords, ps = layer.partStart;
+      const inside = (i: number) => bb[i * 4] >= r0 && bb[i * 4 + 2] <= r1 && bb[i * 4 + 1] >= s0 && bb[i * 4 + 3] <= s1;
+      const misses = (i: number) => bb[i * 4 + 2] < r0 || bb[i * 4] > r1 || bb[i * 4 + 3] < s0 || bb[i * 4 + 1] > s1;
+      const list: FlatMvtFeature[] = [];
+      for (let fi = 0; fi < layer.features.length; fi++) {
+        const f = layer.features[fi], p0 = layer.featureStart[fi], p1 = layer.featureStart[fi + 1];
+        const geometry: Int32Array[] = [];
         if (f.type === MVT_POINT) {
           // A point belongs to one tile only: keep it if it falls inside, without buffer.
-          f.parts.forEach((p) => {
-            const x = Math.round(A + p[0] * S), y = Math.round(B + p[1] * S);
-            if (x >= 0 && x < t.extent && y >= 0 && y < t.extent) geometry.push([[x, y]]);
-          });
+          for (let p = p0; p < p1; p++) {
+            const v = ps[p], x = Math.round(A + c[2 * v] * S), y = Math.round(B + c[2 * v + 1] * S);
+            if (x >= 0 && x < t.extent && y >= 0 && y < t.extent) { const a = new Int32Array(2); a[0] = x; a[1] = y; geometry.push(a); }
+          }
         } else if (f.type === MVT_LINESTRING) {
-          f.parts.forEach((p, i) => {
-            if (misses(f.bbox, i)) return;
-            const pts = toOutput(p, A, B, S, false);
-            const pieces = inside(f.bbox, i) ? [pts] : clipLine(pts, min, max).map((piece) => dedupeRounded(piece, false));
-            for (const piece of pieces) {
-              const d = tol > 0 ? simplifyLine(piece, tol) : piece;
-              if (d.length > 1) geometry.push(d);
-            }
-          });
+          for (let p = p0; p < p1; p++) {
+            if (misses(p)) continue;
+            const pts = toOutput(c, ps[p], ps[p + 1], A, B, S, false, outBuf);
+            const emit = (piece: Pairs<Int32Array>) => {
+              const d = tol > 0 ? simplifyLineFlat(piece, tol, simpBuf) : piece;
+              if (d.n > 1) geometry.push(d.copy());
+            };
+            if (inside(p)) emit(pts);
+            else clipLineFlat(pts, min, max, (piece) => emit(dedupeRoundedFlat(piece, false, roundBuf)));
+          }
         } else {
           // Outer rings are counter-clockwise on the ground; MVT wants them with positive area in
           // y-down pixels, so every ring is reversed. A hole whose outer ring is gone is dropped.
           let outerKept = false;
-          f.parts.forEach((p, i) => {
-            const isOuter = f.outer![i] === 1;
-            if (!isOuter && !outerKept) return;
-            if (misses(f.bbox, i)) { if (isOuter) outerKept = false; return; }
-            let ring = toOutput(p, A, B, S, true);
-            if (!inside(f.bbox, i)) ring = dedupeRounded(clipRing(ring, min, max), true);
-            if (tol > 0) ring = simplifyRing(ring, tol);
+          for (let p = p0; p < p1; p++) {
+            const isOuter = layer.outer[p] === 1;
+            if (!isOuter && !outerKept) continue;
+            if (misses(p)) { if (isOuter) outerKept = false; continue; }
+            let ring = toOutput(c, ps[p], ps[p + 1], A, B, S, true, outBuf);
+            if (!inside(p)) ring = dedupeRoundedFlat(clipRingFlat(ring, min, max), true, roundBuf);
+            if (tol > 0) ring = simplifyRingFlat(ring, tol, simpBuf);
             // Rings smaller than the tolerance squared are specks at this zoom: drop them (an outer ring takes its holes along).
-            if (ring.length < 3 || (tol > 0 && Math.abs(ringArea(ring)) < tol * tol)) { if (isOuter) outerKept = false; return; }
+            if (ring.n < 3 || (tol > 0 && Math.abs(ringAreaFlat(ring)) < tol * tol)) { if (isOuter) outerKept = false; continue; }
             if (isOuter) outerKept = true;
-            geometry.push(ring.reverse());
-          });
+            geometry.push(reversed(ring));
+          }
         }
         if (geometry.length) list.push({ id: f.id, type: f.type, geometry, properties: f.properties });
       }
@@ -258,18 +310,7 @@ export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, MvtFea
   return out;
 }
 
-function dedupeRounded(pts: Pt[], closed: boolean): Pt[] {
-  const out: Pt[] = [];
-  for (const [x0, y0] of pts) {
-    const x = Math.round(x0), y = Math.round(y0), q = out[out.length - 1];
-    if (!q || q[0] !== x || q[1] !== y) out.push([x, y]);
-  }
-  if (closed && out.length > 1 && out[0][0] === out[out.length - 1][0] && out[0][1] === out[out.length - 1][1]) out.pop();
-  return out;
-}
-
-function ringArea(r: Pt[]): number {
-  let a = 0;
-  for (let i = 0, j = r.length - 1; i < r.length; j = i++) a += r[j][0] * r[i][1] - r[i][0] * r[j][1];
-  return a / 2;
+/** Features with flat parts as MvtFeature (x, y pairs as [x, y] points). */
+export function toPoints(features: FlatMvtFeature[]): MvtFeature[] {
+  return features.map((f) => ({ ...f, geometry: f.geometry.map((a) => { const r: [number, number][] = []; for (let i = 0; i < a.length; i += 2) r.push([a[i], a[i + 1]]); return r; }) }));
 }
