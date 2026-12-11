@@ -4,7 +4,8 @@ import type { SourceLayer } from "./projected.js";
 
 function cleanProps(props: Record<string, unknown>): Record<string, PropValue> {
   const out: Record<string, PropValue> = {};
-  for (const [k, v] of Object.entries(props)) {
+  for (const k in props) {
+    const v = props[k];
     if (typeof v === "string" || typeof v === "boolean") out[k] = v;
     else if (typeof v === "number") { if (Number.isFinite(v)) out[k] = v; }
     else if (typeof v === "bigint") out[k] = Number.isSafeInteger(Number(v)) ? Number(v) : v.toString();

@@ -1,5 +1,6 @@
 // Chrome trace of the first load: busy time per thread (main, MapLibre workers, EqualTiles worker)
 // in 100 ms bins, until every tile is loaded. Usage: tsx scripts/trace-threads.ts [query]
+// EXAMPLE_URL picks the page (healpix.html too), VIEW the hash (default 10/35.6812/139.7671).
 import { chromium } from "playwright";
 import { readFileSync } from "node:fs";
 const base = process.env.EXAMPLE_URL ?? "http://127.0.0.1:5180/";
@@ -10,7 +11,7 @@ const page = await browser.newPage({ viewport: { width: 1024, height: 768 } });
 const file = `${process.env.TRACE_DIR ?? "logs"}/trace-first-load.json`;
 await browser.startTracing(page, { path: file, categories: ["devtools.timeline", "disabled-by-default-devtools.timeline", "v8.execute", "toplevel"] });
 const t0 = Date.now();
-await page.goto(`${base}?${process.argv[2] ?? ""}#10/35.6812/139.7671`);
+await page.goto(`${base}?${process.argv[2] ?? ""}#${process.env.VIEW ?? "10/35.6812/139.7671"}`);
 await page.waitForFunction(() => (window as any).map?.loaded() && (window as any).map?.areTilesLoaded(), null, { timeout: 90000 });
 const loaded = Date.now() - t0;
 await browser.stopTracing();

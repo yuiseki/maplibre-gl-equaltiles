@@ -80,16 +80,20 @@ function writeLayer(layer: EncodableLayer, pbf: PbfWriter): void {
   pbf.writeVarintField(15, 2);
   pbf.writeStringField(1, layer.name);
   const keys: string[] = [], keyIdx = new Map<string, number>();
-  const values: PropValue[] = [], valIdx = new Map<string, number>();
+  // Values by type (as `${typeof v}:${v}` would tell them apart, without making that string).
+  const values: PropValue[] = [], strIdx = new Map<string, number>(), numIdx = new Map<number, number>(), boolIdx: (number | undefined)[] = [undefined, undefined];
+  const tags: number[] = [];
   const tagsOf = (props: Record<string, PropValue>): number[] => {
-    const tags: number[] = [];
-    for (const [k, v] of Object.entries(props)) {
+    tags.length = 0;
+    for (const k in props) {
+      const v = props[k];
       if (v === null || v === undefined) continue;
       let ki = keyIdx.get(k);
       if (ki === undefined) { ki = keys.length; keys.push(k); keyIdx.set(k, ki); }
-      const vk = `${typeof v}:${v}`;
-      let vi = valIdx.get(vk);
-      if (vi === undefined) { vi = values.length; values.push(v); valIdx.set(vk, vi); }
+      let vi: number | undefined;
+      if (typeof v === "string") { vi = strIdx.get(v); if (vi === undefined) { vi = values.length; values.push(v); strIdx.set(v, vi); } }
+      else if (typeof v === "number") { vi = numIdx.get(v); if (vi === undefined) { vi = values.length; values.push(v); numIdx.set(v, vi); } }
+      else { const b = v ? 1 : 0; vi = boolIdx[b]; if (vi === undefined) { vi = values.length; values.push(v); boolIdx[b] = vi; } }
       tags.push(ki, vi);
     }
     return tags;
