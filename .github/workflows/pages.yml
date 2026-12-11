@@ -1,9 +1,8 @@
-name: Test and publish the example
+name: Publish the example
 
 on:
   push:
     branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:

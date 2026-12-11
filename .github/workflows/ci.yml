@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22, 24]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Verify built ESM and UMD exports
+        run: |
+          node --input-type=module -e '
+            import * as pkg from "./build/index.js";
+            const expected = ["Protocol", "EqualTilesArchive", "DemArchive", "encodeMvt", "encodePng", "healpixCrs", "chooseOrder", "coverBounds"];
+            for (const name of expected) if (!(name in pkg)) throw new Error(`Missing ESM export: ${name}`);
+            if (pkg.encodePng(1, 1, new Uint8Array([1, 2, 3])).length === 0) throw new Error("encodePng failed");
+          '
+          node -e '
+            const pkg = require("./build/index.umd.cjs");
+            if (typeof pkg.Protocol !== "function" || typeof pkg.encodeMvt !== "function") throw new Error("Missing UMD exports");
+          '
+      - run: npm run build:example

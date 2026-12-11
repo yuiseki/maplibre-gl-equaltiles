@@ -87,7 +87,7 @@ describe("reprojectLayers", () => {
   });
 });
 
-import { mergePolygons } from "../src/projected.ts";
+import { mergePolygons, projectTile, renderTile } from "../src/projected.ts";
 describe("mergePolygons", () => {
   it("joins polygons with equal properties into one feature and leaves the rest", () => {
     const sq = (o: number): [number, number][] => [[o, 0], [o + 1, 0], [o + 1, 1], [o, 1]];
@@ -100,5 +100,44 @@ describe("mergePolygons", () => {
     expect(out).toHaveLength(3);
     expect(out[0].geometry).toEqual([sq(0), sq(2)]);
     expect(out[2].properties).toEqual({ kind: "lake" });
+  });
+
+  it("handles empty properties, key insertion order, value types, and flat geometries", () => {
+    const sq = (o: number) => Int32Array.from([o, 0, o + 1, 0, o + 1, 1, o, 1]);
+    const out = mergePolygons([
+      { type: 3, geometry: [sq(0)], properties: {} },
+      { type: 3, geometry: [sq(2)], properties: {} },
+      { type: 3, geometry: [sq(4)], properties: { a: 1, b: "x" } },
+      { type: 3, geometry: [sq(6)], properties: { b: "x", a: 1 } },
+      { type: 3, geometry: [sq(8)], properties: { a: "1", b: "x" } },
+    ]);
+    expect(out).toHaveLength(3);
+    expect(out[0].geometry).toHaveLength(2);
+    expect(out[1].geometry).toHaveLength(2);
+    expect(out[2].geometry).toHaveLength(1);
+  });
+});
+
+describe("projectTile & renderTile", () => {
+  it("filters layers with keep and renders antimeridian-crossing polygons on both sides", () => {
+    const antiLon = 179.99, antiLat = 0.0;
+    const af = lonLatToXYF(antiLon, antiLat);
+    const aOrder = 4, an = 2 ** aOrder;
+    const aCell = cellOf(aOrder, nestOf(aOrder, af.face, Math.floor(af.x * an), Math.floor(af.y * an)));
+    const ptAt = (lo: number, la: number) => {
+      const f = lonLatToXYF(lo, la);
+      return { x: Math.round((f.x * an - aCell.ix) * E), y: Math.round((f.y * an - aCell.iy) * E) };
+    };
+    const poly = [ptAt(179.5, -0.5), ptAt(179.9, -0.5), ptAt(179.9, 0.5), ptAt(179.5, 0.5)];
+    const source: SourceLayer[] = [
+      { name: "earth", extent: E, features: [{ type: 2, parts: [poly], properties: { kind: "land" } }] },
+      { name: "roads", extent: E, features: [{ type: 1, parts: [[poly[0], poly[1]]], properties: {} }] },
+    ];
+    const pt = projectTile(source, aOrder, aCell, (name) => name === "earth");
+    expect(pt.layers.map((l) => l.name)).toEqual(["earth"]);
+    // z2 tile 3/2 covers lon 90..180, lat -66..0 (includes 179.5..179.9, -0.5..0).
+    const rendered = renderTile(pt, { z: 2, x: 3, y: 2, extent: 4096, buffer: 64 });
+    expect(rendered.get("earth")?.length).toBe(1);
+    expect(rendered.get("roads")).toBeUndefined();
   });
 });

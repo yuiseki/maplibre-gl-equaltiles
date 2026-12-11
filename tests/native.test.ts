@@ -164,6 +164,48 @@ describe("wholeFeatures", () => {
   it("leaves it out without the option", async () => {
     expect(await buildings(false)).toBeUndefined();
   });
+
+  it("handles holes, lines, and points from neighbour tiles correctly", async () => {
+    const p = new Protocol({ workers: 0 });
+    p.add(new EqualTilesArchive("https://example.test/bld-mix", {
+      index: { ...bindex, layers: ["buildings", "roads", "places"] },
+      wholeFeatures: true,
+      readTile: async (face, o, ix, iy) => {
+        if (face !== t.face || o !== 12) return undefined;
+        if (ix === t.ix - 1 && iy === t.iy) {
+          // Neighbour tile: polygon with hole reaching in, line reaching in, and a point (points from neighbours must be excluded).
+          return encodeTile([
+            {
+              name: "buildings", extent: 4096,
+              features: [{
+                geometry: {
+                  type: "Polygon",
+                  coordinates: [
+                    [[4000, 1000], [4300, 1000], [4300, 1400], [4000, 1400]],
+                    [[4120, 1100], [4120, 1300], [4220, 1300], [4220, 1100]],
+                  ],
+                },
+                properties: { kind: "courtyard" },
+              }],
+            },
+            { name: "roads", extent: 4096, features: [{ geometry: { type: "LineString", coordinates: [[3900, 2000], [4200, 2000]] }, properties: {} }] },
+            { name: "places", extent: 4096, features: [{ geometry: { type: "Point", coordinates: [4050, 2000] }, properties: { from: "west" } }] },
+          ]);
+        }
+        if (ix === t.ix && iy === t.iy) {
+          return encodeTile([{ name: "places", extent: 4096, features: [{ geometry: { type: "Point", coordinates: [500, 500] }, properties: { from: "self" } }] }]);
+        }
+        return undefined;
+      },
+    }));
+    const { data } = await p.healpix({ url: `equaltiles-healpix://https://example.test/bld-mix/15/${gx}/${gy}` });
+    const vt = new VectorTile(new PbfReader(new Uint8Array(data as ArrayBuffer)));
+    expect(vt.layers.buildings.length).toBe(1);
+    expect(vt.layers.buildings.feature(0).loadGeometry()).toHaveLength(2); // outer + hole
+    expect(vt.layers.roads.length).toBe(1);
+    expect(vt.layers.places.length).toBe(1);
+    expect(vt.layers.places.feature(0).properties.from).toBe("self");
+  });
 });
 
 describe("Protocol.healpix below a bundle's orders (minZoom, building bundles)", () => {

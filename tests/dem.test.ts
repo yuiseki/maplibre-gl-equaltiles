@@ -85,6 +85,42 @@ describe("prediction from the parent", () => {
     expect([h[0], h[15]]).toEqual([3, 6]);
     expect(h.filter(Number.isNaN).length).toBe(14);
   });
+
+  it("matches exact reference bilinear interpolation for all 4 quadrants, steps, and validity masks", () => {
+    const W = 16;
+    const parent = new Float32Array(W * W);
+    const valid = new Uint8Array(W * W).fill(1);
+    for (let r = 0; r < W; r++) {
+      for (let c = 0; c < W; c++) {
+        parent[r * W + c] = Math.sin(r * 0.7 + c * 0.3) * 500 + r * 11 - c * 7;
+        if ((r * 5 + c * 3) % 19 === 0) valid[r * W + c] = 0;
+      }
+    }
+    const refPredict = (child: number, step: number, mask: Uint8Array | null) => {
+      const out = new Float32Array(W * W);
+      const ox = (child & 1) * (W / 2), oy = (child >> 1) * (W / 2);
+      for (let r = 0; r < W; r++) {
+        const v = Math.max(0, Math.min(W - 1, oy + r / 2 - 0.25));
+        const r0 = Math.floor(v), r1 = Math.min(W - 1, r0 + 1), fy = v - r0;
+        for (let c = 0; c < W; c++) {
+          const u = Math.max(0, Math.min(W - 1, ox + c / 2 - 0.25));
+          const c0 = Math.floor(u), c1 = Math.min(W - 1, c0 + 1), fx = u - c0;
+          const i00 = r0 * W + c0, i01 = r0 * W + c1, i10 = r1 * W + c0, i11 = r1 * W + c1;
+          if (mask && !(mask[i00] && mask[i01] && mask[i10] && mask[i11])) { out[r * W + c] = 0; continue; }
+          const h = (parent[i00] * (1 - fx) + parent[i01] * fx) * (1 - fy) + (parent[i10] * (1 - fx) + parent[i11] * fx) * fy;
+          out[r * W + c] = Number.isNaN(h) ? 0 : step > 0 ? Math.round(h / step) * step : h;
+        }
+      }
+      return out;
+    };
+    for (const child of [0, 1, 2, 3]) {
+      for (const step of [0, 1, 0.25]) {
+        for (const mask of [null, valid]) {
+          expect(predictChild(parent, W, child, step, mask)).toEqual(refPredict(child, step, mask));
+        }
+      }
+    }
+  });
 });
 
 describe("PNG", () => {
@@ -192,6 +228,76 @@ describe("DemArchive", () => {
     await Promise.all([dem.mercatorTile(6, 33, 25), dem.mercatorTile(6, 33, 25)]);
     expect(new Set(reads).size).toBe(reads.length);
     expect(most).toBeGreaterThanOrEqual(3);
+  });
+
+  it("fills invalid child pixels with smooth unrounded parent values and decodes v2 (div=4) deltas", async () => {
+    const w = 8;
+    const idx = { ...index, width: w, maxOrder: 3 };
+    // Root tile has a linear ramp: height = 10 * row + col (all valid).
+    const rootQ = Array.from({ length: w * w }, (_, i) => 10 * Math.floor(i / w) + (i % w));
+    // Child tile (v2, div=4, tol=0) marks only the even pixels valid with delta q = 2 (+0.5 m).
+    const childValid = new Uint8Array(w * w);
+    const childQ: number[] = [];
+    for (let i = 0; i < w * w; i++) {
+      if (i % 2 === 0) { childValid[i] = 1; childQ.push(2); }
+    }
+    const dem = new DemArchive(async (_f, order) => {
+      if (order === 2) return new Uint8Array(deflateRawSync(hpxd({ width: w, tol: 0, q: rootQ })));
+      if (order === 3) return new Uint8Array(deflateRawSync(hpxd({ version: 2, div: 4, width: w, tol: 0, valid: childValid, q: childQ })));
+      return undefined;
+    }, Promise.resolve(idx));
+    const parent = (await dem.grid(4, 2, 0, 0))!;
+    const child = (await dem.grid(4, 3, 1, 0))!;
+    const predRounded = predictChild(parent.fill, w, 1, 0.25, parent.valid);
+    const predSmooth = predictChild(parent.fill, w, 1, 0);
+    for (let i = 0; i < w * w; i++) {
+      if (childValid[i]) expect(child.fill[i]).toBeCloseTo(predRounded[i] + 0.5, 5);
+      else expect(child.fill[i]).toBeCloseTo(predSmooth[i], 5);
+    }
+  });
+
+  it("samples sloped terrain accurately across equatorial, polar-cap, and antimeridian Mercator tiles", async () => {
+    const w = 8;
+    const idx = { ...index, width: w, maxOrder: 3 };
+    // Continuous height field per face: 200 * face + 100 * y + 50 * x.
+    const slopedReader = async (face: number, order: number, ix: number, iy: number) => {
+      if (order > 2) return undefined; // force coarser-order sampling (d > 0) at fine zooms too
+      const n = 2 ** order;
+      const q = Array.from({ length: w * w }, (_, i) => {
+        const r = Math.floor(i / w), c = i % w;
+        const fx = (ix + (c + 0.5) / w) / n, fy = (iy + (r + 0.5) / w) / n;
+        return Math.round(200 * face + 100 * fy + 50 * fx);
+      });
+      return new Uint8Array(deflateRawSync(hpxd({ width: w, tol: 0, q })));
+    };
+    const dem = new DemArchive(slopedReader, Promise.resolve(idx), { tileSize: 16, orderOffset: 0 });
+    // Test equatorial tile, high-latitude polar-cap tile (|z| > 2/3), and antimeridian edge tiles (x=0, x=2^z-1).
+    for (const [z, x, y] of [[4, 8, 8], [4, 5, 1], [4, 0, 7], [4, 15, 7]] as [number, number, number][]) {
+      const { w: tw, h } = heightsFromPng(await dem.mercatorTile(z, x, y));
+      expect(tw).toBe(16);
+      const n = 2 ** z;
+      for (const [col, row] of [[3, 3], [8, 8], [12, 12]]) {
+        const lon = ((x + (col + 0.5) / tw) / n) * 360 - 180;
+        const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + (row + 0.5) / tw)) / n))) * 180) / Math.PI;
+        const xyf = lonLatToXYF(lon, lat);
+        const expected = 200 * xyf.face + 100 * xyf.y + 50 * xyf.x;
+        // Within 1.5 m (rounding of integer root + bilinear edge clamp).
+        expect(Math.abs(h[row * tw + col] - expected)).toBeLessThan(1.5);
+      }
+    }
+  });
+
+  it("rejects with AbortError when signal is aborted and respects cacheOutput", async () => {
+    const dem = new DemArchive(reader([]), Promise.resolve(index), { tileSize: 8, cacheOutput: 2 });
+    const ac = new AbortController();
+    ac.abort();
+    await expect(dem.mercatorTile(4, 8, 8, ac.signal)).rejects.toMatchObject({ name: "AbortError" });
+    await dem.mercatorTile(4, 8, 8);
+    await dem.mercatorTile(4, 8, 9);
+    await dem.mercatorTile(4, 8, 10);
+    expect(dem.hasMercatorTile(4, 8, 8)).toBe(false);
+    expect(dem.hasMercatorTile(4, 8, 9)).toBe(true);
+    expect(dem.hasMercatorTile(4, 8, 10)).toBe(true);
   });
 });
 
