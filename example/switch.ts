@@ -26,6 +26,15 @@ export function healpixNorth(lng: number, lat: number): number {
   return (Math.atan2(b[0] - a[0], b[1] - a[1]) * 180) / Math.PI;
 }
 
+/**
+ * The map's bearing measured from true north instead of from "up" in the plane: `planeBearing` minus
+ * `north`, where north points in the plane (healpixNorth), in -180..180.
+ */
+export function trueBearing(planeBearing: number, north: number): number {
+  const b = (((planeBearing - north) % 360) + 540) % 360 - 180;
+  return b === -180 ? 180 : b;
+}
+
 /** Keeps `a`'s href pointing at the other page with this map's view (and the same query). */
 export function linkTo(a: HTMLAnchorElement, map: MaplibreMap, page: string, toHealpix: boolean): void {
   const update = () => {

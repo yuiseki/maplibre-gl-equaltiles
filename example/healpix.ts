@@ -1,10 +1,11 @@
 // EqualTiles drawn in their own projection: the map's CRS is the HEALPix plane, tiles are used as they are.
-import { addProjection, addProtocol, Map as MaplibreMap, NavigationControl, setWorkerUrl, TerrainControl, type StyleSpecification } from "maplibre-gl";
+import { addProjection, addProtocol, Map as MaplibreMap, setWorkerUrl, TerrainControl, type StyleSpecification } from "maplibre-gl";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { healpixCrs, Protocol } from "../src/index.ts";
 import { buildingsBundle, demBundle, equalTilesStyle, plusBundle } from "./style.ts";
-import { HEALPIX_BEARING, linkTo } from "./switch.ts";
+import { TrueNorthNavigationControl } from "./compass.ts";
+import { HEALPIX_BEARING, healpixNorth, linkTo } from "./switch.ts";
 
 setWorkerUrl(workerUrl);
 addProjection(healpixCrs("custom:healpix"));
@@ -57,7 +58,8 @@ style.layers.splice(ocean, 1,
 // the plane. A bearing of 45 turns the view so north is up.
 const map = new MaplibreMap({ container: "map", style, center: [139.767, 35.681], zoom: 10, bearing: HEALPIX_BEARING, maxPitch: 85, hash: true });
 mapForCenter = map;
-map.addControl(new NavigationControl({ visualizePitch: true, visualizeRoll: true, showZoom: true, showCompass: true }));
+// The needle and its button follow true north, which is not "up" in the plane.
+map.addControl(new TrueNorthNavigationControl({ visualizePitch: true, visualizeRoll: true, showZoom: true, showCompass: true }, healpixNorth));
 if (dem) map.addControl(new TerrainControl({ source: "dem-terrain", exaggeration: 1 }));
 // The zoom and the HEALPix order of the tiles drawn at it (grid zoom = order + 3).
 const show = () => { const z = map.getZoom(); document.getElementById("zoom")!.textContent = `z${z.toFixed(1)} · Norder ${Math.max(0, Math.floor(z) - 3)}`; };

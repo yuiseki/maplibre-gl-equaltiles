@@ -28,3 +28,19 @@ describe("healpixNorth", () => {
     expect(healpixNorth(45, 70)).toBeCloseTo(45, 6);
   });
 });
+
+describe("trueBearing", () => {
+  // Where north pointed on screen on the live page at bearing 45, measured with map.project:
+  // straight up in Tokyo, 29.05 degrees clockwise at 60 N 20 E, 45 at 75 N 0 E.
+  it("gives the bearing from true north that the compass needle shows", async () => {
+    const { healpixNorth, trueBearing } = await import("../example/switch.ts");
+    expect(trueBearing(45, healpixNorth(139.767, 35.681))).toBeCloseTo(0, 6);
+    expect(trueBearing(45, healpixNorth(20, 60))).toBeCloseTo(-29.05, 1);
+    expect(trueBearing(45, healpixNorth(0, 75))).toBeCloseTo(-45, 1);
+  });
+  it("stays in -180..180", async () => {
+    const { trueBearing } = await import("../example/switch.ts");
+    expect(trueBearing(-170, 45)).toBeCloseTo(145, 6);
+    expect(trueBearing(170, -45)).toBeCloseTo(-145, 6);
+  });
+});
