@@ -368,7 +368,12 @@ export class EqualTilesArchive {
     return new Promise<Uint8Array>((resolve, reject) => {
       const onAbort = () => {
         j.waiters--;
-        if (j.waiters === 0 && !j.pinned) j.ac.abort();
+        if (j.waiters === 0 && !j.pinned) {
+          // Forget the build now, not when it settles: a request for the same tile in between (a drag
+          // away and back) would join it and get its abort, and MapLibre leaves that tile empty.
+          if (this.building.get(key) === j) this.building.delete(key);
+          j.ac.abort();
+        }
         reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
       };
       signal.addEventListener("abort", onAbort, { once: true });

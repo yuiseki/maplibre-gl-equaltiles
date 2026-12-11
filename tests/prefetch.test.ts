@@ -26,6 +26,28 @@ describe("EqualTilesArchive output cache", () => {
     await b.mercatorTile(10, 909, 403);
     expect(once).toBe(calls);
   });
+  it("builds again when asked right after every caller aborted (a drag away and back)", async () => {
+    const a = new EqualTilesArchive("https://example.test/b", { index, readTile: async () => { await new Promise((r) => setTimeout(r, 10)); return undefined; } });
+    const ac = new AbortController();
+    const first = a.mercatorTile(10, 909, 403, ac.signal);
+    first.catch(() => {});
+    ac.abort();
+    await expect(first).rejects.toThrow();
+    // The aborted build has not settled yet: a new caller must not get its abort.
+    const again = await a.mercatorTile(10, 909, 403, new AbortController().signal);
+    expect(again).toBeInstanceOf(Uint8Array);
+  });
+  it("does not join an aborted build that is still settling", async () => {
+    const a = new EqualTilesArchive("https://example.test/b", { index, readTile: async () => { await new Promise((r) => setTimeout(r, 10)); return undefined; } });
+    const ac = new AbortController();
+    const first = a.mercatorTile(10, 909, 403, ac.signal);
+    first.catch(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    ac.abort();
+    // Same turn as the abort: the build is still in `building`.
+    const again = await a.mercatorTile(10, 909, 403, new AbortController().signal);
+    expect(again).toBeInstanceOf(Uint8Array);
+  });
 });
 
 describe("prefetchTiles", () => {

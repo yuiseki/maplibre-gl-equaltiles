@@ -170,14 +170,17 @@ const protocol = new Protocol({ layerMaxOrder: { earth: 9 }, bundles: { [buildin
 // style: { type: "vector", url: `equaltiles://${buildings}` } and a fill-extrusion layer on "buildings"
 ```
 
-To draw them at z12 too, add `minZoom: 12` and a smaller `floorMinArea` for the bundle:
-`{ wholeFeatures: true, minZoom: 12, floorMinArea: 4 }` keeps buildings of at least 4 square pixels
-(about 1000 m² in Tokyo) there. The bundles have no coarser tiles, so z12 still downloads the
-order-12 tiles in full: a z12.4 view of central Tokyo tilted 55° reads about 23 MB (2.2 MB when
-buildings start at z13).
+To draw them at z12 too, add `minZoom: 12` and `floorMinArea: 0` for the bundle:
+`{ wholeFeatures: true, minZoom: 12, floorMinArea: 0 }`. MapLibre mixes z12 and z13 tiles in one
+view (with 3D terrain, and when the map is tilted), so the z12 tiles should hold the same buildings
+as the z13 ones: with a larger `floorMinArea` (4 square pixels is about 1000 m² in Tokyo) the z12
+tiles show only large buildings, and the houses vanish in a band that moves as the map is dragged.
+The bundles have no coarser tiles, so z12 downloads the order-12 tiles in full either way: a z12.4
+view of central Tokyo tilted 55° reads about 23 MB (2.2 MB when buildings start at z13). Further
+away in a tilted view, MapLibre draws z10 tiles and coarser, and there are no buildings there.
 
 The example takes `?buildings=osm` (default), `?buildings=overture`, a bundle URL, or `?buildings=none`,
-draws buildings from z12 (`?bldminzoom=13` to start at z13, `?bldarea=` for the area threshold).
+draws buildings from z12 (`?bldminzoom=13` to start at z13, `?bldarea=` for an area threshold at z12).
 
 ## Elevation (hill shading and 3D terrain)
 

@@ -39,9 +39,12 @@ const protocol = new Protocol({
   // The plus bundle keeps landuse at orders 6-10 only: finer zooms read it from order 10, coarser
   // ones from order 6 (large green areas only).
   bundles: {
-    // Buildings exist at order 12 only (z13 on); z12 reads them too, keeping those of at least
-    // ?bldarea= square pixels (default 4, about 1000 m² in Tokyo). ?bldminzoom=13 turns that off.
-    ...(buildings ? { [buildings]: { wholeFeatures: true, minZoom: Number(params.get("bldminzoom") ?? 12), floorMinArea: Number(params.get("bldarea") ?? 4), priority: order ? 2 : 0 } } : {}),
+    // Buildings exist at order 12 only (z13 on); z12 reads them too, all of them by default:
+    // MapLibre mixes z12 and z13 tiles in one view (terrain, pitch), and a z12 tile that kept only the
+    // large ones left a band without houses that moved as the map was dragged. ?bldarea= keeps only
+    // those of at least that many square pixels at z12 (4 is about 1000 m² in Tokyo); ?bldminzoom=13
+    // stops drawing them at z12.
+    ...(buildings ? { [buildings]: { wholeFeatures: true, minZoom: Number(params.get("bldminzoom") ?? 12), floorMinArea: Number(params.get("bldarea") ?? 0), priority: order ? 2 : 0 } } : {}),
     ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, layerMinOrder: { landuse: 6 }, priority: order ? 1 : 0 } } : {}),
     ...(dem ? { [dem]: { priority: order ? 3 : 0 } } : {}),
   },
@@ -79,7 +82,7 @@ const map = new MaplibreMap({
   hash: true,
 });
 mapForCenter = map;
-map.addControl(new NavigationControl());
+map.addControl(new NavigationControl({ visualizePitch: true, visualizeRoll: true, showZoom: true, showCompass: true }));
 map.addControl(new GlobeControl());
 if (dem) map.addControl(new TerrainControl({ source: "dem-terrain", exaggeration: 1 }));
 const show = () => { document.getElementById("zoom")!.textContent = `z${map.getZoom().toFixed(1)}`; };
