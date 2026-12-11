@@ -39,7 +39,10 @@ export interface EqualTilesIndex {
 export type RawTileReader = (face: number, order: number, ix: number, iy: number) => Promise<Uint8Array | undefined>;
 
 export interface ArchiveOptions {
-  /** Shift the chosen HEALPix order: +1 fetches finer tiles (sharper, 4x the tiles). Default 0. */
+  /**
+   * Shift of the chosen HEALPix order. Default -0.5: the matching order rounded down, as the HEALPix
+   * page does. 0 rounds to the nearest (4x the tiles on half the zooms); +1 fetches finer tiles.
+   */
   orderOffset?: number;
   /** Give up and return an empty tile when one Mercator tile needs more source tiles than this. Default 32. */
   maxSourceTiles?: number;
@@ -246,7 +249,7 @@ export class EqualTilesArchive {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
     const options: ArchiveOptions = { ...allOptions, ...(allOptions.bundles?.[this.baseUrl] ?? {}) };
     this.opts = {
-      orderOffset: options.orderOffset ?? 0,
+      orderOffset: options.orderOffset ?? -0.5,
       maxSourceTiles: options.maxSourceTiles ?? 32,
       cacheSize: options.cacheSize ?? 256,
       extent: options.extent ?? 4096,

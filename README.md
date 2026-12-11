@@ -126,7 +126,7 @@ The tiles are drawn as they are, so the map cannot undo it.
 | Option | Default | Meaning |
 |---|---|---|
 | `layerMaxOrder` | `{}` | Deepest HEALPix order that holds each layer. A bundle may stop storing a layer at some order and expect readers to take it from the parent tiles; deeper zooms then read that layer from the coarser tiles. |
-| `orderOffset` | `0` | Shift the HEALPix order used for each zoom. `+1` reads tiles twice as fine (4x as many). `-0.5` rounds down instead of to the nearest, like the HEALPix page; the example takes `?orderoffset=-0.5`. |
+| `orderOffset` | `-0.5` | Shift the HEALPix order used for each zoom. The default rounds down, as the HEALPix page does; `0` rounds to the nearest (on half the zooms one order finer, 4x the tiles), `+1` reads tiles twice as fine again. The example takes `?orderoffset=`. |
 | `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty, except Mercator z = minOrder + 1, drawn straight from the coarsest tiles. Bundles that start finer than order 6 (the building bundles start at 12) never get an overview. |
 | `wholeFeatures` | `false` | The bundle keeps each feature whole in the tile that holds its centroid, so features reach into neighbouring tiles. Each output tile then also reads the neighbours and clips what reaches in. Set it for the building bundles. |
 | `layerMinOrder` | `{}` | Shallowest order that holds each layer. Coarser zooms read the layer from that order, merged, keeping polygons of at least `floorMinArea` square pixels (default 36), and skip it past `floorMaxTiles` tiles (default 64). |
@@ -225,10 +225,10 @@ The format (`hpxd`) is described on the data set card of `KenjiYoshida/equaltile
 Norder 3 down a tile keeps only its difference from the parent stretched 2x, in steps of
 2·tol + 1 metres. So a tile is decoded from Norder 2 down; the plugin asks for a tile and all its
 ancestors at once, then decodes top-down and keeps the decoded tiles. Each Mercator tile reads the
-order whose pixels are about as fine as its own (`demOrderFor`, rounded up: never coarser), and
-where that order is missing (the sea past Norder 5, everywhere but Japan past Norder 9) the finest
-ancestor stands in. `dem: { orderOffset: -1 }` reads the coarser neighbour instead, about a quarter
-as many tiles (the example takes `?demorderoffset=-1`).
+order whose pixels are about as fine as its own (`demOrderFor`): by default the one just coarser,
+with pixels up to twice as wide as the screen's (`dem: { orderOffset: -1 }`; `0` takes the one
+just finer, about 4x the data). Where that order is missing (the sea past Norder 5, everywhere
+but Japan past Norder 9) the finest ancestor stands in. The example takes `?demorderoffset=`.
 
 Details checked against the live data, beyond the card:
 
@@ -250,7 +250,7 @@ tile (Mt Fuji there: `healpix.html#12.87/35.345/138.735/20/72`).
 
 A HEALPix tile of order k is about sqrt(π/3)/2^k Earth radii wide; a Mercator tile of zoom z is
 2π·cos(lat)/2^z wide. The plugin picks the k that makes them the same size, about z − 2.6 at the
-equator, clamped to the bundle's `minOrder`..`maxOrder`. The tiles that overlap a Mercator tile
+equator, rounded down (`orderOffset`), clamped to the bundle's `minOrder`..`maxOrder`. The tiles that overlap a Mercator tile
 are found by walking HEALPix neighbours from the tile under its centre (usually 4 to 14 tiles).
 
 ## Loading bundles in turn, nearest the centre first

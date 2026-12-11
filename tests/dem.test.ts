@@ -162,7 +162,7 @@ describe("DemArchive", () => {
 
   it("draws the height of the face under each pixel, from the finest tile there is", async () => {
     const reads: string[] = [];
-    const dem = new DemArchive(reader(reads), Promise.resolve(index), { tileSize: 16 });
+    const dem = new DemArchive(reader(reads), Promise.resolve(index), { tileSize: 16, orderOffset: 0 });
     // Tile 5/16/12 (lon 0..11.25, lat 34..41) at 16 px wants Norder 4 for 8-px DEM tiles.
     const png = await dem.mercatorTile(5, 16, 12);
     const { w, h } = heightsFromPng(png);
@@ -174,6 +174,13 @@ describe("DemArchive", () => {
       expect(h[row * w + col]).toBe(100 * lonLatToXYF(lon, lat).face + 3);
     }
     expect(reads.some((r) => r.split("/")[1] === "4")).toBe(true);
+  });
+
+  it("reads the coarser neighbour order by default (orderOffset -1)", async () => {
+    const reads: string[] = [];
+    await new DemArchive(reader(reads), Promise.resolve(index), { tileSize: 16 }).mercatorTile(5, 16, 12);
+    const orders = new Set(reads.map((r) => Number(r.split("/")[1])));
+    expect(Math.max(...orders)).toBe(3);
   });
 
   it("reads all the ancestors of a tile at once, and each tile once", async () => {

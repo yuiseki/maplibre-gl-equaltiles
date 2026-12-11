@@ -5,6 +5,21 @@ import { Protocol, prefetchTiles } from "../src/protocol.ts";
 
 const index: EqualTilesIndex = { minOrder: 4, maxOrder: 12, layers: ["places"], faces: Array.from({ length: 12 }, (_, f) => ({ face: f, file: `face${f}.pmtiles` })) };
 
+describe("EqualTilesArchive order", () => {
+  const ordersRead = async (orderOffset?: number) => {
+    const reads = new Set<number>();
+    const a = new EqualTilesArchive("https://example.test/b", { index, ...(orderOffset === undefined ? {} : { orderOffset }), readTile: async (_f, o) => { reads.add(o); return undefined; } });
+    await a.mercatorTile(10, 909, 403); // Tokyo: z10 matches order 7.68
+    return [...reads];
+  };
+  it("rounds the order down by default, as the HEALPix page does", async () => {
+    expect(await ordersRead()).toEqual([7]);
+  });
+  it("rounds to the nearest with orderOffset 0", async () => {
+    expect(await ordersRead(0)).toEqual([8]);
+  });
+});
+
 describe("EqualTilesArchive output cache", () => {
   it("builds a Mercator tile once", async () => {
     const reads: string[] = [];

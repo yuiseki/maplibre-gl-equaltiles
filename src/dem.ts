@@ -149,8 +149,9 @@ export interface DemOptions {
   /** Finished Mercator tiles kept (about 0.8 MB each at 512 px). Default 32. */
   cacheOutput?: number;
   /**
-   * Shift of the order used for each Mercator tile. Default 0: the coarsest order whose pixels are
-   * no wider than the Mercator pixels. -1 reads about a quarter as many tiles.
+   * Shift of the order used for each Mercator tile. Default -1: the finest order whose pixels are
+   * wider than the Mercator pixels (up to twice). 0 takes the coarsest one whose pixels are no
+   * wider, about 4x the tiles.
    */
   orderOffset?: number;
 }
@@ -175,7 +176,7 @@ export class DemArchive {
 
   constructor(private readonly read: RawTileReader, private readonly index: Promise<DemIndex>, options: DemOptions = {}) {
     this.tileSize = options.tileSize ?? 512;
-    this.orderOffset = options.orderOffset ?? 0;
+    this.orderOffset = options.orderOffset ?? -1;
     this.cacheTiles = options.cacheTiles ?? 64;
     this.cacheOutput = options.cacheOutput ?? 32;
   }
