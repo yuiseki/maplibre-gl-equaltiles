@@ -18,6 +18,8 @@ const ALL: Record<string, string> = {
   "equaltiles": `${base}?buildings=none`,
   "equaltiles+bld": `${base}?buildings=osm`,
   "equaltiles+bld+prewarm": `${base}?buildings=osm&prewarm=1`,
+  // No bundle order and no limit on tiles at once (as before the centre-first loading).
+  "equaltiles+bld+unordered": `${base}?buildings=osm&order=0&parallel=1000`,
 };
 const cases = process.env.CASES ? process.env.CASES.split(",") : ["liberty", "bright", "equaltiles", "equaltiles+bld"];
 // PAUSE_MS: stay this long at the start zoom (tiles loaded) before each animation, as a person would.
