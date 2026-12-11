@@ -105,6 +105,7 @@ new Map({
 | `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty, except Mercator z = minOrder + 1, drawn straight from the coarsest tiles. Bundles that start finer than order 6 (the building bundles start at 12) never get an overview. |
 | `wholeFeatures` | `false` | The bundle keeps each feature whole in the tile that holds its centroid, so features reach into neighbouring tiles. Each output tile then also reads the neighbours and clips what reaches in. Set it for the building bundles. |
 | `layerMinOrder` | `{}` | Shallowest order that holds each layer. Coarser zooms read the layer from that order, merged, keeping polygons of at least `floorMinArea` square pixels (default 36), and skip it past `floorMaxTiles` tiles (default 64). |
+| `minZoom` | unset | Draw a bundle without an overview from this Mercator zoom on, below its own range too (for the building bundles, `12` instead of 13). Those zooms read the coarsest order, at most `floorMaxTiles` tiles, and keep polygons of at least `floorMinArea` square pixels, unmerged. |
 | `prefetch` | `{ minZoom: 4, parallel: 16, idleMs: 500 }` | See "Prefetching for zoom-outs". `false` turns it off. |
 | `cacheTileBytes` | `67108864` | Bytes of finished Mercator tiles kept. |
 | `bundles` | `{}` | Options for one bundle, by its URL, over the options above: `{ "https://…/osm-world-buildings": { wholeFeatures: true } }`. |
@@ -161,7 +162,14 @@ const protocol = new Protocol({ layerMaxOrder: { earth: 9 }, bundles: { [buildin
 // style: { type: "vector", url: `equaltiles://${buildings}` } and a fill-extrusion layer on "buildings"
 ```
 
-The example takes `?buildings=osm` (default), `?buildings=overture`, a bundle URL, or `?buildings=none`.
+To draw them at z12 too, add `minZoom: 12` and a smaller `floorMinArea` for the bundle:
+`{ wholeFeatures: true, minZoom: 12, floorMinArea: 4 }` keeps buildings of at least 4 square pixels
+(about 1000 m² in Tokyo) there. The bundles have no coarser tiles, so z12 still downloads the
+order-12 tiles in full: a z12.4 view of central Tokyo tilted 55° reads about 23 MB (2.2 MB when
+buildings start at z13).
+
+The example takes `?buildings=osm` (default), `?buildings=overture`, a bundle URL, or `?buildings=none`,
+draws buildings from z12 (`?bldminzoom=13` to start at z13, `?bldarea=` for the area threshold).
 
 ## Elevation (hill shading and 3D terrain)
 

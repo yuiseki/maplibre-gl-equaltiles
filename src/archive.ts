@@ -73,6 +73,13 @@ export interface ArchiveOptions {
    * get an overview (the building bundles start at order 12: one would read millions of tiles).
    */
   overview?: { minZoom?: number; layers?: string[] } | false;
+  /**
+   * Draw the bundle from this Mercator zoom on, also below its own range (z < minOrder + 1), for
+   * bundles without an overview such as the building bundles: those zooms read the coarsest order
+   * (at most `floorMaxTiles` tiles) and keep only polygons of at least `floorMinArea` square
+   * pixels, unmerged. Unset: the range starts at minOrder + 1.
+   */
+  minZoom?: number;
   /** Douglas–Peucker tolerance in output units (extent 4096). Default 1. */
   simplify?: number;
   /** HTTP range requests in flight at once, per archive. Default 16. */
@@ -196,7 +203,7 @@ async function readIndex(url: string): Promise<EqualTilesIndex> {
 
 export class EqualTilesArchive {
   readonly baseUrl: string;
-  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "layerMinOrder" | "overview" | "bundles" | "dem">>;
+  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "layerMinOrder" | "overview" | "bundles" | "dem" | "minZoom">>;
   private readonly layerMinOrder: Record<string, number>;
   private readonly decoded = new Map<string, Promise<SourceLayer[] | null>>();
   /** Finished Mercator tiles, least recently used first. */
@@ -206,6 +213,7 @@ export class EqualTilesArchive {
   private readonly building = new Map<string, { promise: Promise<Uint8Array>; ac: AbortController; waiters: number; pinned: boolean }>();
   private overview: { minZoom: number; layers?: string[] } | false;
   private readonly overviewOption: ArchiveOptions["overview"];
+  private readonly minZoom?: number;
   private cachedVertices = 0;
   private readonly cacheSizes = new Map<string, number>();
   private readonly layerMaxOrder: Record<string, number>;
@@ -232,6 +240,7 @@ export class EqualTilesArchive {
       floorMinArea: options.floorMinArea ?? 36,
     };
     this.overviewOption = options.overview;
+    this.minZoom = options.minZoom;
     this.overview = false;
     this.layerMaxOrder = options.layerMaxOrder ?? {};
     this.layerMinOrder = options.layerMinOrder ?? {};
@@ -363,7 +372,10 @@ export class EqualTilesArchive {
     this.overview = resolveOverview(this.overviewOption, idx.minOrder);
     const overview = z < idx.minOrder + 2 && !!this.overview;
     if (overview && this.overview && z < this.overview.minZoom) return new Uint8Array(0);
-    if (!overview && (tiles.length > this.opts.maxSourceTiles || z < idx.minOrder + 1)) return new Uint8Array(0);
+    // Below the bundle's range without an overview: drawn only from minZoom on, large polygons only.
+    const below = !overview && z < idx.minOrder + 1;
+    if (below && (this.minZoom === undefined || z < this.minZoom || tiles.length > this.opts.floorMaxTiles)) return new Uint8Array(0);
+    if (!overview && !below && tiles.length > this.opts.maxSourceTiles) return new Uint8Array(0);
     // Layers capped below the chosen order are read from coarser tiles.
     const capped = new Map<number, Set<string>>();
     for (const [name, max] of Object.entries(this.layerMaxOrder)) {
@@ -404,6 +416,7 @@ export class EqualTilesArchive {
       const f = layers.get(name);
       if (f) layers.set(name, mergePolygons(dropSmallPolygons(f, minArea)));
     }
+    if (below) for (const [name, f] of layers) layers.set(name, dropSmallPolygons(f, minArea));
     return encodeMvt([...layers].filter(([, f]) => f.length).map(([name, features]) => ({ name, extent: this.opts.extent, features: overview ? mergePolygons(features) : features })));
   }
 

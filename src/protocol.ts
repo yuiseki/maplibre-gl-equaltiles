@@ -156,7 +156,9 @@ export class Protocol {
   }
 
   private minZoomFor(base: string, idx: { minOrder: number }): number {
-    return minZoomOf(resolveOverview(this.optionsFor(base).overview, idx.minOrder), idx.minOrder + 1);
+    const o = this.optionsFor(base);
+    const own = minZoomOf(resolveOverview(o.overview, idx.minOrder), idx.minOrder + 1);
+    return o.minZoom === undefined ? own : Math.min(own, o.minZoom);
   }
 
   /**

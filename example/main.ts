@@ -32,7 +32,9 @@ const protocol = new Protocol({
   // The plus bundle keeps landuse at orders 6-10 only: finer zooms read it from order 10, coarser
   // ones from order 6 (large green areas only).
   bundles: {
-    ...(buildings ? { [buildings]: { wholeFeatures: true } } : {}),
+    // Buildings exist at order 12 only (z13 on); z12 reads them too, keeping those of at least
+    // ?bldarea= square pixels (default 4, about 1000 m² in Tokyo). ?bldminzoom=13 turns that off.
+    ...(buildings ? { [buildings]: { wholeFeatures: true, minZoom: Number(params.get("bldminzoom") ?? 12), floorMinArea: Number(params.get("bldarea") ?? 4) } } : {}),
     ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, layerMinOrder: { landuse: 6 } } } : {}),
   },
 });
