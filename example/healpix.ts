@@ -23,7 +23,10 @@ const protocol = new Protocol({
   ...(params.has("workers") ? { workers: Number(params.get("workers")) } : {}),
   overview: { layers: ["earth"] },
   bundles: {
-    ...(buildings ? { [buildings]: { wholeFeatures: true, priority: order ? 2 : 0 } } : {}),
+    // Buildings exist at order 12 only (grid z15); grid z13 and z14 merge the order-12 tiles under
+    // them, as the Mercator example does from z12 (grid z13 is about Mercator z11.7 in Tokyo).
+    // ?bldminzoom= sets the first grid zoom, ?bldarea= drops buildings under that many square pixels.
+    ...(buildings ? { [buildings]: { wholeFeatures: true, minZoom: Number(params.get("bldminzoom") ?? 13), floorMinArea: Number(params.get("bldarea") ?? 0), priority: order ? 2 : 0 } } : {}),
     ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, priority: order ? 1 : 0 } } : {}),
     ...(dem ? { [dem]: { priority: order ? 3 : 0 } } : {}),
   },
@@ -59,3 +62,5 @@ const show = () => { document.getElementById("zoom")!.textContent = `z${map.getZ
 map.on("zoomend", show);
 show();
 (window as unknown as { map: MaplibreMap }).map = map;
+// The protocol too, to ask it for tiles from the console.
+(window as unknown as { protocol: Protocol }).protocol = protocol;

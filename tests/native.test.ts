@@ -165,3 +165,62 @@ describe("wholeFeatures", () => {
     expect(await buildings(false)).toBeUndefined();
   });
 });
+
+describe("Protocol.healpix below a bundle's orders (minZoom, building bundles)", () => {
+  // A building bundle: order 12 only. Each of its tiles holds one square building in its middle,
+  // a quarter of the tile wide, plus a small one (1/64 wide) near its lower-left corner.
+  const bIndex: EqualTilesIndex = { minOrder: 12, maxOrder: 12, layers: ["buildings"], faces: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((f) => ({ face: f, file: `face${f}.pmtiles` })) };
+  const square = (x0: number, y0: number, w: number) => ({ type: "Polygon" as const, coordinates: [[[x0, y0], [x0 + w, y0], [x0 + w, y0 + w], [x0, y0 + w], [x0, y0]] as [number, number][]] });
+  const reads: string[] = [];
+  const archive = (options: Record<string, unknown>) => new EqualTilesArchive("https://example.test/bld", {
+    index: bIndex, wholeFeatures: true, ...options,
+    readTile: async (face, o, ix, iy) => {
+      reads.push(`${face}/${o}/${ix}/${iy}`);
+      return encodeTile([{ name: "buildings", extent: 4096, features: [
+        { geometry: square(1536, 1536, 1024), properties: { big: true } },
+        { geometry: square(100, 100, 64), properties: { big: false } },
+      ] }]);
+    },
+  });
+  // Grid zoom 15 = order 12. Tokyo's grid tile at z14 covers 2 x 2 of them.
+  const [u, v] = lonLatToPlane(139.767, 35.681);
+  const z = 14, n = 2 ** (z - 3), x = Math.floor(u * n), y = Math.floor((1 - v) * n);
+  const features = async (p: Protocol) => {
+    const { data } = await p.healpix({ url: `equaltiles-healpix://https://example.test/bld/${z}/${x}/${y}` });
+    const l = new VectorTile(new PbfReader(new Uint8Array(data as ArrayBuffer))).layers.buildings;
+    return l ? Array.from({ length: l.length }, (_, i) => l.feature(i)) : [];
+  };
+
+  it("draws nothing there without minZoom", async () => {
+    const p = new Protocol({ workers: 0 });
+    p.add(archive({}));
+    expect(await features(p)).toHaveLength(0);
+    expect((await p.healpix({ url: "equaltiles-healpix://https://example.test/bld" })).data).toMatchObject({ minzoom: 15 });
+  });
+
+  it("from minZoom, merges the order-12 tiles under the grid tile, each building whole and in its place", async () => {
+    const p = new Protocol({ workers: 0, bundles: { "https://example.test/bld": { minZoom: 13 } } });
+    p.add(archive({ minZoom: 13, floorMinArea: 0 }));
+    expect((await p.healpix({ url: "equaltiles-healpix://https://example.test/bld" })).data).toMatchObject({ minzoom: 13 });
+    const fs = await features(p);
+    // 2 x 2 tiles, two buildings each; neighbours' small ones near the edges reach into the buffer only.
+    const centred = fs.filter((f) => { const ring = f.loadGeometry()[0], cx = ring.reduce((t, q) => t + q.x, 0) / ring.length, cy = ring.reduce((t, q) => t + q.y, 0) / ring.length; return cx >= 0 && cx < 4096 && cy >= 0 && cy < 4096; });
+    expect(fs.filter((f) => f.properties.big)).toHaveLength(4);
+    expect(centred).toHaveLength(8);
+    // The big buildings are 512 units wide (a quarter of a half), centred in the four quarters.
+    const centres = fs.filter((f) => f.properties.big).map((f) => {
+      const ring = f.loadGeometry()[0], xs = ring.map((q) => q.x), ys = ring.map((q) => q.y);
+      expect(Math.max(...xs) - Math.min(...xs)).toBe(512);
+      return `${(Math.max(...xs) + Math.min(...xs)) / 2},${(Math.max(...ys) + Math.min(...ys)) / 2}`;
+    }).sort();
+    expect(centres).toEqual(["1024,1024", "1024,3072", "3072,1024", "3072,3072"]);
+  });
+
+  it("keeps only the large ones with floorMinArea", async () => {
+    const p = new Protocol({ workers: 0 });
+    p.add(archive({ minZoom: 13, floorMinArea: 36 }));
+    const fs = await features(p);
+    expect(fs.every((f) => f.properties.big)).toBe(true);
+    expect(fs).toHaveLength(4);
+  });
+});

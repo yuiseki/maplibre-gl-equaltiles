@@ -264,9 +264,11 @@ export class Protocol {
     return o.minZoom === undefined ? own : Math.min(own, o.minZoom);
   }
 
-  /** First grid zoom of a bundle in the HEALPix CRS: z0 with an overview, else its own first order. */
+  /** First grid zoom of a bundle in the HEALPix CRS: z0 with an overview, else its own first order or minZoom. */
   private healpixMinZoomFor(base: string, idx: { minOrder: number }): number {
-    return minZoomOf(resolveOverview(this.optionsFor(base).overview, idx.minOrder), idx.minOrder + GRID_ZOOM_OFFSET);
+    const o = this.optionsFor(base);
+    const own = minZoomOf(resolveOverview(o.overview, idx.minOrder), idx.minOrder + GRID_ZOOM_OFFSET);
+    return o.minZoom === undefined ? own : Math.min(own, o.minZoom);
   }
 
   /** TileJSON for a bundle in the HEALPix CRS. Zoom range: the HEALPix orders as grid zooms. */

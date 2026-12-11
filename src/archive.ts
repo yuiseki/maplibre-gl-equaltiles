@@ -456,6 +456,33 @@ export class EqualTilesArchive {
     return encodeMvt([...layers].filter(([, f]) => f.length).map(([name, features]) => ({ name, extent: this.opts.extent, features: overview ? mergePolygons(features) : features })));
   }
 
+  /**
+   * Grid tile z/x/y above the bundle's coarsest order, for a bundle without an overview (building
+   * bundles): drawn from `minZoom` on, from the m x m tiles of that order under it (and, with
+   * `wholeFeatures`, the ring of tiles around them), at most `floorMaxTiles` of them. Features are
+   * kept as they are (not merged); polygons under `floorMinArea` square pixels are dropped.
+   */
+  private async gridTileBelow(z: number, x: number, y: number, finest: number, signal?: AbortSignal): Promise<Uint8Array> {
+    if (this.minZoom === undefined || z < this.minZoom) return new Uint8Array(0);
+    const m = 2 ** (finest - z);
+    if (m * m > this.opts.floorMaxTiles) return new Uint8Array(0);
+    const r = this.opts.wholeFeatures ? 1 : 0, cells: { face: number; a: number; b: number }[] = [];
+    const jobs: Promise<{ a: number; b: number; layers: SourceLayer[] | null }>[] = [];
+    for (let b = -r; b < m + r; b++) for (let a = -r; a < m + r; a++) {
+      const t = gridToTile(finest, x * m + a, y * m + b);
+      if (!t) continue;
+      if (a >= 0 && a < m && b >= 0 && b < m) cells.push({ face: t.face, a, b });
+      jobs.push(this.decodedTile(t.face, t.order, t.ix, t.iy).then((layers) => ({ a, b, layers })));
+    }
+    const parts = await Promise.all(jobs);
+    signal?.throwIfAborted();
+    let layers = gatherCells(parts, m, this.opts.buffer);
+    const minArea = this.opts.floorMinArea * (this.opts.extent / 512) ** 2;
+    if (minArea > 0) layers = layers.map((l) => ({ ...l, features: dropSmallPolygons(l.features, minArea) })).filter((l) => l.features.length);
+    if (cells.length) layers.push(faceLayer(cells, m));
+    return encodeMvt(layers);
+  }
+
   /** One source tile decoded, cached briefly (neighbouring grid tiles read the same ones). */
   private decodedTile(face: number, order: number, ix: number, iy: number): Promise<SourceLayer[] | null> {
     const key = `${face}/${order}/${ix}/${iy}`;
@@ -504,7 +531,8 @@ export class EqualTilesArchive {
     // Overview: the m x m grid tiles of the coarsest order under this one, shrunk into it. Grid tiles
     // above order 0 (z < 3) span several faces; the grid takes care of that.
     this.overview = resolveOverview(this.overviewOption, (await this.index()).minOrder);
-    if (!this.overview || z < this.overview.minZoom) return new Uint8Array(0);
+    if (!this.overview) return this.gridTileBelow(z, x, y, finest, signal);
+    if (z < this.overview.minZoom) return new Uint8Array(0);
     const m = 2 ** (finest - z);
     const keep = this.overview.layers;
     const jobs: Promise<{ a: number; b: number; layers: MvtLayer[] } | null>[] = [];
@@ -532,6 +560,51 @@ export class EqualTilesArchive {
     if (cells.length) out.push(faceLayer(cells, m));
     return encodeMvt(out);
   }
+}
+
+/**
+ * Moves the tiles under a grid tile (cell a, b of an m x m block, b down; -1 and m for neighbours)
+ * into its own y-down coordinates and clips them to the tile plus `buffer`. Points are kept only
+ * from the cells inside.
+ */
+function gatherCells(parts: { a: number; b: number; layers: SourceLayer[] | null }[], m: number, buffer: number): MvtLayer[] {
+  const out = new Map<string, MvtLayer>();
+  for (const p of parts) {
+    if (!p.layers) continue;
+    const inside = p.a >= 0 && p.a < m && p.b >= 0 && p.b < m;
+    for (const l of flipLayers(p.layers)) {
+      const E = l.extent, min = -buffer, max = E + buffer;
+      let o = out.get(l.name);
+      if (!o) { o = { name: l.name, extent: E, features: [] }; out.set(l.name, o); }
+      for (const f of l.features) {
+        if (f.type === 1) {
+          if (inside) o.features.push({ ...f, geometry: f.geometry.map((part) => part.map(([x, y]) => [Math.round((x + p.a * E) / m), Math.round((y + p.b * E) / m)] as [number, number])) });
+          continue;
+        }
+        const moved = f.geometry.map((part) => part.map(([x, y]) => [(x + p.a * E) / m, (y + p.b * E) / m] as [number, number]));
+        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+        for (const part of moved) for (const [x, y] of part) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        if (x1 < min || x0 > max || y1 < min || y0 > max) continue;
+        const geometry: [number, number][][] = [];
+        if (f.type === 2) for (const part of moved) for (const piece of clipLine(part, min, max)) { const d = piece.map(([x, y]) => [Math.round(x), Math.round(y)] as [number, number]); if (d.length > 1) geometry.push(d); }
+        else {
+          let outerKept = false;
+          for (const ring of moved) {
+            let ar = 0;
+            for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) ar += ring[j][0] * ring[i][1] - ring[i][0] * ring[j][1];
+            const isOuter = ar > 0;
+            if (!isOuter && !outerKept) continue;
+            const c = clipRing(ring, min, max).map(([x, y]) => [Math.round(x), Math.round(y)] as [number, number]);
+            const kept = c.length >= 3;
+            if (isOuter) outerKept = kept;
+            if (kept) geometry.push(c);
+          }
+        }
+        if (geometry.length) o.features.push({ ...f, geometry });
+      }
+    }
+  }
+  return [...out.values()].filter((l) => l.features.length);
 }
 
 /**
