@@ -126,7 +126,7 @@ The tiles are drawn as they are, so the map cannot undo it.
 | Option | Default | Meaning |
 |---|---|---|
 | `layerMaxOrder` | `{}` | Deepest HEALPix order that holds each layer. A bundle may stop storing a layer at some order and expect readers to take it from the parent tiles; deeper zooms then read that layer from the coarser tiles. |
-| `orderOffset` | `-0.5` | Shift the HEALPix order used for each zoom. The default rounds down, as the HEALPix page does; `0` rounds to the nearest (on half the zooms one order finer, 4x the tiles), `+1` reads tiles twice as fine again. The example takes `?orderoffset=`. |
+| `orderOffset` | `-0.5` | Shift the HEALPix order used for each zoom. The default rounds down, as the HEALPix page does; `0` rounds to the nearest (on half the zooms one order finer, 4x the tiles), `+1` reads tiles twice as fine again. Fractional values are supported. The example takes `?orderoffset=`. |
 | `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty, except Mercator z = minOrder + 1, drawn straight from the coarsest tiles. Bundles that start finer than order 6 (the building bundles start at 12) never get an overview. |
 | `wholeFeatures` | `false` | The bundle keeps each feature whole in the tile that holds its centroid, so features reach into neighbouring tiles. Each output tile then also reads the neighbours and clips what reaches in. Set it for the building bundles. |
 | `layerMinOrder` | `{}` | Shallowest order that holds each layer. Coarser zooms read the layer from that order, merged, keeping polygons of at least `floorMinArea` square pixels (default 36), and skip it past `floorMaxTiles` tiles (default 64). |
@@ -252,6 +252,56 @@ A HEALPix tile of order k is about sqrt(π/3)/2^k Earth radii wide; a Mercator t
 2π·cos(lat)/2^z wide. The plugin picks the k that makes them the same size, about z − 2.6 at the
 equator, rounded down (`orderOffset`), clamped to the bundle's `minOrder`..`maxOrder`. The tiles that overlap a Mercator tile
 are found by walking HEALPix neighbours from the tile under its centre (usually 4 to 14 tiles).
+
+To override the order offset for one bundle after construction, use
+`protocol.setOrderOffset(bundleUrl, offset)`. Pass the bundle URL without the `equaltiles://`
+prefix, and omit the offset to restore the constructor setting. Already queued requests retain
+their original offset. The override applies to reprojected vector tiles.
+
+Reload the MapLibre source so it requests tiles again. For example, with a vector source using
+the bundle URL from the first example:
+
+```js
+const bundle = "https://tiles.equaltiles.org/osm-world-base-mlt";
+protocol.setOrderOffset(bundle, -0.75);
+map.getSource("osm").setUrl(`equaltiles://${bundle}`);
+```
+
+## Concentration
+
+Web maps usually select tile detail from the display zoom. EqualTiles lets you vary the source
+order at the same display zoom. This keeps the map scale fixed while changing how much detail
+the reader sees and how many source cells the map loads. We call this choice **concentration**.
+Start with a default that fits your map and let readers adjust it when they need more or less
+detail.
+
+Add a shift `s` to your normal `orderOffset`. If the style expects certain layers to appear at
+specific zooms, evaluate it at `Z + s` too. A layer whose style and data both start at zoom 15
+has zero headroom. A shift of `-1` delays the data to zoom 16, so moving the layer's
+`minzoom` to 16 keeps their original headroom. Rounding to integer orders, bundle limits, and
+the latitude used for each tile can still affect exactly when data appears.
+
+```js
+import { shiftStyleZoom } from "maplibre-gl-equaltiles";
+
+const s = -1;
+protocol.setOrderOffset(bundle, -0.5 + s);
+map.setStyle(shiftStyleZoom(originalStyle, s), { diff: false });
+```
+
+Here a full style reload asks for new tiles as it applies the shifted style. The helper copies
+the input, shifts layer zoom limits and zoom stops in filters, paint, and layout, and preserves
+source settings. It handles zoom-driven `interpolate`, `step`, and legacy zoom functions.
+Keep the original style for subsequent shifts.
+
+Order selection already accounts for latitude. If your app adds a latitude term to the style
+shift, pass `{ sizeShift: s }` to use the reader's shift alone for properties such as
+`line-width`, `text-size`, and `circle-radius`. This keeps the latitude term on content
+availability while leaving display sizes under the reader's control.
+
+The Mercator demo's **Concentration** slider adds a shift to the initial `?orderoffset=`
+(or to the library default when the parameter is absent). At slider zero, the demo starts
+with its usual tiles and style.
 
 ## Loading bundles in turn, nearest the centre first
 

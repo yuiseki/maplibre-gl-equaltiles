@@ -241,7 +241,8 @@ export class EqualTilesArchive {
   private readonly cacheSizes = new Map<string, number>();
   private readonly layerMaxOrder: Record<string, number>;
   private readonly readTile: RawTileReader;
-  private indexPromise: Promise<EqualTilesIndex>;
+  private readonly indexPromise: Promise<EqualTilesIndex>;
+  private loadedIndex?: EqualTilesIndex;
   private readonly faces = new Map<number, BatchReader>();
   private readonly cache = new Map<string, Promise<ProjectedTile | null>>();
 
@@ -267,9 +268,12 @@ export class EqualTilesArchive {
     this.overview = false;
     this.layerMaxOrder = options.layerMaxOrder ?? {};
     this.layerMinOrder = options.layerMinOrder ?? {};
-    this.indexPromise = options.index
+    this.indexPromise = (options.index
       ? Promise.resolve(options.index)
-      : readIndex(`${this.baseUrl}/index.json`);
+      : readIndex(`${this.baseUrl}/index.json`)).then((index) => {
+      this.loadedIndex = index;
+      return index;
+    });
     this.indexPromise.catch(() => { /* reported to whoever awaits it */ });
     this.readTile = options.readTile ?? ((face, order, ix, iy) => this.readFromPmtiles(face, order, ix, iy));
   }
@@ -346,8 +350,22 @@ export class EqualTilesArchive {
   async plan(z: number, x: number, y: number): Promise<{ order: number; tiles: number[] }> {
     const idx = await this.indexPromise;
     const b = tileBounds(z, x, y);
-    const order = chooseOrder(z, (b.north + b.south) / 2, idx.minOrder, idx.maxOrder, this.opts.orderOffset);
+    const order = this.orderFor(z, b, idx);
     return { order, tiles: coverBounds(order, this.opts.wholeFeatures ? widen(b, order) : b) };
+  }
+
+  private orderFor(z: number, b: LonLatBounds, idx: EqualTilesIndex, orderOffset = this.opts.orderOffset): number {
+    return chooseOrder(z, (b.north + b.south) / 2, idx.minOrder, idx.maxOrder, orderOffset);
+  }
+
+  /** Wait for the shared index without keeping an aborted caller waiting for the network. */
+  private waitForIndex(signal?: AbortSignal): Promise<EqualTilesIndex> {
+    if (!signal) return this.indexPromise;
+    return new Promise((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      void this.indexPromise.then(resolve, reject).then(() => signal.removeEventListener("abort", abort));
+    });
   }
 
   /**
@@ -355,8 +373,13 @@ export class EqualTilesArchive {
    * once its source tiles have been read (before they are decoded and drawn), so a caller can let
    * other downloads start. See `shared` for the cache.
    */
-  mercatorTile(z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<Uint8Array> {
-    return this.shared(`${z}/${x}/${y}`, (s, f) => this.buildMercatorTile(z, x, y, s, f), signal, onFetched);
+  async mercatorTile(z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void, orderOffset?: number): Promise<Uint8Array> {
+    signal?.throwIfAborted();
+    const idx = this.loadedIndex ?? await this.waitForIndex(signal);
+    signal?.throwIfAborted();
+    const b = tileBounds(z, x, y);
+    const order = this.orderFor(z, b, idx, orderOffset);
+    return this.shared(`${z}/${x}/${y}/${order}`, (s, f) => this.buildMercatorTile(z, x, y, b, idx, order, s, f), signal, onFetched);
   }
 
   /**
@@ -401,8 +424,10 @@ export class EqualTilesArchive {
   }
 
   /** True if Mercator tile z/x/y is finished and kept. */
-  hasMercatorTile(z: number, x: number, y: number): boolean {
-    return this.built.has(`${z}/${x}/${y}`);
+  hasMercatorTile(z: number, x: number, y: number, orderOffset?: number): boolean {
+    if (!this.loadedIndex) return false;
+    const order = this.orderFor(z, tileBounds(z, x, y), this.loadedIndex, orderOffset);
+    return this.built.has(`${z}/${x}/${y}/${order}`);
   }
 
   private keep(key: string, bytes: Uint8Array): void {
@@ -415,9 +440,8 @@ export class EqualTilesArchive {
     }
   }
 
-  private async buildMercatorTile(z: number, x: number, y: number, signal?: AbortSignal, fetched?: () => void): Promise<Uint8Array> {
-    const { order, tiles } = await this.plan(z, x, y);
-    const idx = await this.index();
+  private async buildMercatorTile(z: number, x: number, y: number, b: LonLatBounds, idx: EqualTilesIndex, order: number, signal: AbortSignal, fetched: () => void): Promise<Uint8Array> {
+    const tiles = coverBounds(order, this.opts.wholeFeatures ? widen(b, order) : b);
     this.overview = resolveOverview(this.overviewOption, idx.minOrder);
     const overview = z < idx.minOrder + 2 && !!this.overview;
     if (overview && this.overview && z < this.overview.minZoom) return new Uint8Array(0);
@@ -433,7 +457,6 @@ export class EqualTilesArchive {
       capped.get(max)!.add(name);
     }
     // Layers that start below the chosen order ("floor" layers) are read from finer tiles.
-    const b = tileBounds(z, x, y);
     const floored = new Map<number, Set<string>>();
     for (const [name, min] of Object.entries(this.layerMinOrder)) {
       if (min <= order) continue;
@@ -455,9 +478,9 @@ export class EqualTilesArchive {
     }
 
     const pending = passes.map((p) => Promise.all(p.tiles.map((t) => this.projectedTile(p.order, t, p.layers))));
-    if (fetched) void Promise.all(passes.flatMap((p) => p.tiles.map((t) => this.readDone(p.order, t, p.layers)))).then(fetched);
+    void Promise.all(passes.flatMap((p) => p.tiles.map((t) => this.readDone(p.order, t, p.layers)))).then(fetched);
     const projected = await Promise.all(pending);
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
     const layers = new Map<string, FlatMvtFeature[]>();
     const target = { z, x, y, extent: this.opts.extent, buffer: this.opts.buffer, simplify: this.opts.simplify };
     for (const list of projected) for (const pt of list) if (pt) renderTile(pt, target, layers);

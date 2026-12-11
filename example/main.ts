@@ -1,7 +1,7 @@
 import { addProtocol, GlobeControl, Map as MaplibreMap, NavigationControl, prewarm, setWorkerCount, setWorkerUrl, TerrainControl } from "maplibre-gl";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { Protocol } from "../src/index.ts";
+import { Protocol, shiftStyleZoom } from "../src/index.ts";
 import { buildingsBundle, demBundle, equalTilesStyle, plusBundle } from "./style.ts";
 import { linkTo } from "./switch.ts";
 
@@ -18,6 +18,8 @@ const params = new URLSearchParams(location.search);
 // ?workers=0 builds tiles on the main thread (for comparison).
 const workers = params.has("workers") ? Number(params.get("workers")) : undefined;
 const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";
+const configuredOffset = params.has("orderoffset") ? Number(params.get("orderoffset")) : undefined;
+const initialOffset = Number.isFinite(configuredOffset) ? configuredOffset : undefined;
 const buildings = buildingsBundle(params);
 const plus = plusBundle(params);
 const dem = demBundle(params);
@@ -34,7 +36,7 @@ const protocol = new Protocol({
   ...(params.has("parallel") ? { parallelTiles: Number(params.get("parallel")) } : {}),
   // The HEALPix order is rounded down by default, as on the HEALPix page; ?orderoffset=0 rounds it to
   // the nearest (about twice the source data, finer roads and names half a zoom sooner).
-  ...(params.has("orderoffset") ? { orderOffset: Number(params.get("orderoffset")) } : {}),
+  orderOffset: initialOffset,
   // ?demorderoffset=0 reads elevation one order finer than the default (about 4x the data).
   ...(params.has("demorderoffset") ? { dem: { orderOffset: Number(params.get("demorderoffset")) } } : {}),
   layerMaxOrder: { earth: 9 },
@@ -88,6 +90,30 @@ const map = new MaplibreMap({
   hash: true,
 });
 mapForCenter = map;
+
+if (typeof style !== "string") {
+  document.getElementById("concentration")!.hidden = false;
+  const slider = document.getElementById("concentration-shift") as HTMLInputElement;
+  const value = document.getElementById("concentration-value") as HTMLOutputElement;
+  const sources = ["equaltiles", "plus", "buildings", "earth-low"];
+  slider.addEventListener("input", () => {
+    value.value = slider.valueAsNumber > 0 ? `+${slider.value}` : slider.value;
+  });
+  // Apply the style and request fresh tiles together when the control is released.
+  slider.addEventListener("change", () => {
+    const shift = slider.valueAsNumber;
+    for (const url of new Set([bundle, plus, buildings])) {
+      if (url) protocol.setOrderOffset(url, shift === 0 ? undefined : (initialOffset ?? -0.5) + shift);
+    }
+    const next = shiftStyleZoom(style, shift);
+    next.layers = next.layers.map((layer, i) => "source" in layer && sources.includes(layer.source) ? layer : style.layers[i]);
+    const current = map.getStyle();
+    if (current?.projection) next.projection = current.projection;
+    next.terrain = map.getTerrain() ?? undefined;
+    map.setStyle(next, { diff: false });
+  });
+}
+
 map.addControl(new NavigationControl({ visualizePitch: true, visualizeRoll: true, showZoom: true, showCompass: true }));
 map.addControl(new GlobeControl());
 if (dem) map.addControl(new TerrainControl({ source: "dem-terrain", exaggeration: 1 }));
