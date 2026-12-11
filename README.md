@@ -207,8 +207,8 @@ Details checked against the live data, beyond the card:
   byte, `div` (4), and heights are in steps of (2·tol + 1) / div metres, with the prediction
   rounded to 1/div. The top of Mt Fuji then decodes to 3773 m.
 
-The example draws hill shading unless `?dem=none`; `?terrain=1` starts with 3D terrain on (or use
-the terrain button). Try `?terrain=1#12.2/35.345/138.735/-25/72` for Mt Fuji. Elevation is drawn
+The example draws hill shading and 3D terrain unless `?dem=none`; `?terrain=0` starts with the
+terrain off (the terrain button toggles it). Try `#12.2/35.345/138.735/-25/72` for Mt Fuji. Elevation is drawn
 in Web Mercator only, not in native mode.
 
 ## How a zoom picks a HEALPix order

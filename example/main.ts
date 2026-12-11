@@ -56,8 +56,8 @@ if (params.get("trace") === "1") {
 
 // ?labels=0 hides place names (for measuring what labels cost).
 const style = params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0", plus && `equaltiles://${plus}`, dem && `equaltiles://${dem}`);
-// ?terrain=1 starts with 3D terrain on (the terrain button toggles it).
-if (dem && params.get("terrain") === "1" && typeof style !== "string") style.terrain = { source: "dem-terrain", exaggeration: 1 };
+// 3D terrain is on unless ?terrain=0 (the terrain button toggles it).
+if (dem && params.get("terrain") !== "0" && typeof style !== "string") style.terrain = { source: "dem-terrain", exaggeration: 1 };
 if (params.get("labels") === "0" && typeof style !== "string") style.layers = style.layers.filter((l) => l.type !== "symbol");
 
 const map = new MaplibreMap({
