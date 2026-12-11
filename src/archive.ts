@@ -4,7 +4,7 @@ import { decodeTile } from "@maplibre/mlt";
 import { chooseOrder, coverBounds } from "./cover.js";
 import { tileBounds } from "./mercator.js";
 import { encodeMvt, type MvtFeature } from "./mvt.js";
-import { reprojectLayers, type SourceLayer } from "./reproject.js";
+import { projectTile, renderTile, type ProjectedTile, type SourceLayer } from "./projected.js";
 import { cellOf } from "./vendor/healpix.js";
 
 /** The catalog file of a bundle (SPEC.md section 7). */
@@ -68,7 +68,7 @@ export class EqualTilesArchive {
   private readonly readTile: RawTileReader;
   private indexPromise: Promise<EqualTilesIndex>;
   private readonly faces = new Map<number, PMTiles>();
-  private readonly cache = new Map<string, Promise<SourceLayer[] | null>>();
+  private readonly cache = new Map<string, Promise<ProjectedTile | null>>();
 
   constructor(baseUrl: string, options: ArchiveOptions = {}) {
     this.baseUrl = baseUrl.replace(/\/+$/, "");
@@ -104,13 +104,17 @@ export class EqualTilesArchive {
     return r ? new Uint8Array(r.data) : undefined;
   }
 
-  /** Decoded layers of one source tile, cached (least recently used goes first). */
-  sourceTile(order: number, npix: number): Promise<SourceLayer[] | null> {
-    const key = `${order}/${npix}`;
+  /**
+   * One source tile moved into Mercator, cached (least recently used goes first). `layers` limits
+   * which layers are kept (and is part of the cache key).
+   */
+  projectedTile(order: number, npix: number, layers?: string[]): Promise<ProjectedTile | null> {
+    const key = `${order}/${npix}${layers ? "/" + layers.join(",") : ""}`;
     const hit = this.cache.get(key);
     if (hit) { this.cache.delete(key); this.cache.set(key, hit); return hit; }
     const c = cellOf(order, npix);
-    const p = this.readTile(c.face, order, c.ix, c.iy).then((b) => (b ? decodeMlt(b) : null));
+    const keep = layers ? (name: string) => layers.includes(name) : undefined;
+    const p = this.readTile(c.face, order, c.ix, c.iy).then((b) => (b ? projectTile(decodeMlt(b), order, c, keep) : null));
     p.catch(() => this.cache.delete(key));
     this.cache.set(key, p);
     while (this.cache.size > this.opts.cacheSize) this.cache.delete(this.cache.keys().next().value!);
@@ -136,25 +140,19 @@ export class EqualTilesArchive {
       if (!capped.has(max)) capped.set(max, new Set());
       capped.get(max)!.add(name);
     }
-    const passes: { order: number; tiles: number[]; keep: (name: string) => boolean }[] = [
-      { order, tiles, keep: (name) => !(this.layerMaxOrder[name] < order) },
-    ];
+    // Main pass: every layer except the capped ones. Capped layers: one pass per cap order.
+    const all = (await this.index()).layers;
+    const cappedNames = new Set([...capped.values()].flatMap((v) => [...v]));
+    const mainLayers = cappedNames.size && all ? all.filter((n) => !cappedNames.has(n)) : undefined;
+    const passes: { order: number; tiles: number[]; layers?: string[] }[] = [{ order, tiles, layers: mainLayers }];
     const b = tileBounds(z, x, y);
-    for (const [k, names] of capped) passes.push({ order: k, tiles: coverBounds(k, b), keep: (name) => names.has(name) });
+    for (const [k, names] of capped) passes.push({ order: k, tiles: coverBounds(k, b), layers: [...names].sort() });
 
-    const decoded = await Promise.all(passes.map((p) => Promise.all(p.tiles.map((t) => this.sourceTile(p.order, t)))));
+    const projected = await Promise.all(passes.map((p) => Promise.all(p.tiles.map((t) => this.projectedTile(p.order, t, p.layers)))));
     signal?.throwIfAborted();
     const layers = new Map<string, MvtFeature[]>();
     const target = { z, x, y, extent: this.opts.extent, buffer: this.opts.buffer };
-    passes.forEach((p, pi) => decoded[pi].forEach((src, i) => {
-      if (!src) return;
-      const wanted = src.filter((l) => p.keep(l.name));
-      if (!wanted.length) return;
-      for (const [name, feats] of reprojectLayers(wanted, p.order, cellOf(p.order, p.tiles[i]), target)) {
-        const list = layers.get(name);
-        if (list) list.push(...feats); else layers.set(name, feats);
-      }
-    }));
+    for (const list of projected) for (const pt of list) if (pt) renderTile(pt, target, layers);
     return encodeMvt([...layers].map(([name, features]) => ({ name, extent: this.opts.extent, features })));
   }
 }

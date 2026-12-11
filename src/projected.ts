@@ -1,0 +1,205 @@
+/**
+ * EqualTiles features moved once into Web Mercator, kept compact, then cut into any number of
+ * Mercator tiles. One EqualTiles tile feeds several Mercator tiles (and several zooms), so the
+ * HEALPix -> lon/lat -> Mercator step runs once per source vertex instead of once per output tile.
+ */
+import { clipLine, clipRing, type Pt } from "./clip.js";
+import { MAX_MERCATOR_LAT } from "./mercator.js";
+import { MVT_LINESTRING, MVT_POINT, MVT_POLYGON, type MvtFeature, type PropValue } from "./mvt.js";
+import { xyfToLonLat, type HpxCell } from "./vendor/healpix.js";
+
+/** A decoded source feature: integer coordinates in the EqualTiles tile (y up), parts as MLT gives them. */
+export interface SourceFeature {
+  id?: number | bigint;
+  /** 0 point, 1 line, 2 polygon, 3 multipoint, 4 multiline, 5 multipolygon (MLT GEOMETRY_TYPE). */
+  type: number;
+  parts: { x: number; y: number }[][];
+  properties: Record<string, unknown>;
+}
+
+export interface SourceLayer {
+  name: string;
+  extent: number;
+  features: SourceFeature[];
+}
+
+export interface ProjectedFeature {
+  id?: number;
+  type: 1 | 2 | 3;
+  /** Per part: x, y pairs in units of 1/2^order of the Mercator world, relative to the tile anchor. */
+  parts: Float32Array[];
+  /** Per part: [minX, minY, maxX, maxY] in the same units. */
+  bbox: Float32Array;
+  /** Polygons: per part, 1 for an outer ring, 0 for a hole. */
+  outer?: Uint8Array;
+  properties: Record<string, PropValue>;
+}
+
+export interface ProjectedTile {
+  order: number;
+  /** Mercator world coordinates (0..1) of the anchor: the tile's centre. */
+  ax: number;
+  ay: number;
+  /** Extent of all parts, relative units. */
+  minX: number;
+  maxX: number;
+  layers: { name: string; features: ProjectedFeature[] }[];
+  vertices: number;
+}
+
+export interface Target {
+  z: number;
+  x: number;
+  y: number;
+  /** Output tile extent (MVT units). */
+  extent: number;
+  /** Clip buffer around the output tile, in output units. */
+  buffer: number;
+}
+
+function cleanProps(props: Record<string, unknown>): Record<string, PropValue> {
+  const out: Record<string, PropValue> = {};
+  for (const [k, v] of Object.entries(props)) {
+    if (typeof v === "string" || typeof v === "boolean") out[k] = v;
+    else if (typeof v === "number") { if (Number.isFinite(v)) out[k] = v; }
+    else if (typeof v === "bigint") out[k] = Number.isSafeInteger(Number(v)) ? Number(v) : v.toString();
+    else if (v !== null && v !== undefined) out[k] = JSON.stringify(v);
+  }
+  return out;
+}
+
+const D2R = Math.PI / 180;
+const S_MAX = Math.sin(MAX_MERCATOR_LAT * D2R);
+
+/** Moves one EqualTiles tile into Mercator. `keep` filters layers by name. */
+export function projectTile(layers: SourceLayer[], order: number, cell: HpxCell, keep?: (name: string) => boolean): ProjectedTile {
+  const n = 2 ** order;
+  const ll = [0, 0];
+  xyfToLonLat(cell.face, (cell.ix + 0.5) / n, (cell.iy + 0.5) / n, ll);
+  const ax = (ll[0] + 180) / 360;
+  const merY = (lat: number) => { const s = Math.max(-S_MAX, Math.min(S_MAX, Math.sin(lat * D2R))); return 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI); };
+  const ay = merY(ll[1]);
+  let vertices = 0, minX = Infinity, maxX = -Infinity;
+  const out: ProjectedTile["layers"] = [];
+  for (const layer of layers) {
+    if (keep && !keep(layer.name)) continue;
+    const E = layer.extent;
+    const features: ProjectedFeature[] = [];
+    for (const f of layer.features) {
+      const mvtType = f.type === 0 || f.type === 3 ? MVT_POINT : f.type === 1 || f.type === 4 ? MVT_LINESTRING : f.type === 2 || f.type === 5 ? MVT_POLYGON : 0;
+      if (!mvtType) continue;
+      const srcParts = mvtType === MVT_POINT ? f.parts.flat().map((v) => [v]) : f.parts;
+      const parts: Float32Array[] = [];
+      const bbox = new Float32Array(srcParts.length * 4);
+      const outer = mvtType === MVT_POLYGON ? new Uint8Array(srcParts.length) : undefined;
+      srcParts.forEach((part, pi) => {
+        let len = part.length;
+        // Rings may repeat the first point at the end; drop it.
+        if (mvtType === MVT_POLYGON && len > 1 && part[0].x === part[len - 1].x && part[0].y === part[len - 1].y) len--;
+        const a = new Float32Array(len * 2);
+        let prevX = ax, bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity, area = 0;
+        for (let i = 0; i < len; i++) {
+          const v = part[i];
+          xyfToLonLat(cell.face, (cell.ix + v.x / E) / n, (cell.iy + v.y / E) / n, ll);
+          let mx = (ll[0] + 180) / 360;
+          mx += Math.round(prevX - mx); // keep longitudes continuous (across the antimeridian)
+          prevX = mx;
+          const x = (mx - ax) * n, y = (merY(ll[1]) - ay) * n;
+          a[2 * i] = x; a[2 * i + 1] = y;
+          if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
+          if (outer) { const w = part[(i + len - 1) % len]; area += (w.x - v.x) * (v.y + w.y); }
+        }
+        if (outer) outer[pi] = area > 0 ? 1 : 0; // counter-clockwise in source (y up) = outer (SPEC.md)
+        bbox.set([bx0, by0, bx1, by1], pi * 4);
+        if (bx0 < minX) minX = bx0; if (bx1 > maxX) maxX = bx1;
+        parts.push(a);
+        vertices += len;
+      });
+      const id = typeof f.id === "bigint" ? (Number.isSafeInteger(Number(f.id)) ? Number(f.id) : undefined) : f.id;
+      features.push({ id, type: mvtType as 1 | 2 | 3, parts, bbox, outer, properties: cleanProps(f.properties) });
+    }
+    out.push({ name: layer.name, features });
+  }
+  return { order, ax, ay, minX, maxX, layers: out, vertices };
+}
+
+/** Converts a part to rounded output coordinates, dropping repeated points. */
+function toOutput(a: Float32Array, A: number, B: number, S: number, closed: boolean): Pt[] {
+  const out: Pt[] = [];
+  let lx = NaN, ly = NaN;
+  for (let i = 0; i < a.length; i += 2) {
+    const x = Math.round(A + a[i] * S), y = Math.round(B + a[i + 1] * S);
+    if (x !== lx || y !== ly) { out.push([x, y]); lx = x; ly = y; }
+  }
+  if (closed && out.length > 1 && out[0][0] === lx && out[0][1] === ly) out.pop();
+  return out;
+}
+
+/** Cuts the part of a projected tile that falls in Mercator tile `t`, appending to `out` per layer. */
+export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, MvtFeature[]> = new Map()): Map<string, MvtFeature[]> {
+  const N = 2 ** t.z;
+  const S = (t.extent * N) / 2 ** pt.order; // output units per relative unit
+  const min = -t.buffer, max = t.extent + t.buffer;
+  // The tile may need drawing once, or (at the lowest zooms, near the antimeridian) also one world over.
+  for (const k of [0, -1, 1]) {
+    const A = ((pt.ax + k) * N - t.x) * t.extent;
+    const B = (pt.ay * N - t.y) * t.extent;
+    if (A + pt.maxX * S < min || A + pt.minX * S > max) continue;
+    // Each output unit is (min..max) in relative units: (v - A) / S.
+    const r0 = (min - A) / S, r1 = (max - A) / S, s0 = (min - B) / S, s1 = (max - B) / S;
+    const inside = (bb: Float32Array, i: number) => bb[i * 4] >= r0 && bb[i * 4 + 2] <= r1 && bb[i * 4 + 1] >= s0 && bb[i * 4 + 3] <= s1;
+    const misses = (bb: Float32Array, i: number) => bb[i * 4 + 2] < r0 || bb[i * 4] > r1 || bb[i * 4 + 3] < s0 || bb[i * 4 + 1] > s1;
+    for (const layer of pt.layers) {
+      const list: MvtFeature[] = [];
+      for (const f of layer.features) {
+        const geometry: Pt[][] = [];
+        if (f.type === MVT_POINT) {
+          // A point belongs to one tile only: keep it if it falls inside, without buffer.
+          f.parts.forEach((p) => {
+            const x = Math.round(A + p[0] * S), y = Math.round(B + p[1] * S);
+            if (x >= 0 && x < t.extent && y >= 0 && y < t.extent) geometry.push([[x, y]]);
+          });
+        } else if (f.type === MVT_LINESTRING) {
+          f.parts.forEach((p, i) => {
+            if (misses(f.bbox, i)) return;
+            const pts = toOutput(p, A, B, S, false);
+            if (inside(f.bbox, i)) { if (pts.length > 1) geometry.push(pts); return; }
+            for (const piece of clipLine(pts, min, max)) {
+              const d = dedupeRounded(piece, false);
+              if (d.length > 1) geometry.push(d);
+            }
+          });
+        } else {
+          // Outer rings are counter-clockwise on the ground; MVT wants them with positive area in
+          // y-down pixels, so every ring is reversed. A hole whose outer ring is gone is dropped.
+          let outerKept = false;
+          f.parts.forEach((p, i) => {
+            const isOuter = f.outer![i] === 1;
+            if (!isOuter && !outerKept) return;
+            if (misses(f.bbox, i)) { if (isOuter) outerKept = false; return; }
+            let ring = toOutput(p, A, B, S, true);
+            if (!inside(f.bbox, i)) ring = dedupeRounded(clipRing(ring, min, max), true);
+            if (ring.length < 3) { if (isOuter) outerKept = false; return; }
+            if (isOuter) outerKept = true;
+            geometry.push(ring.reverse());
+          });
+        }
+        if (geometry.length) list.push({ id: f.id, type: f.type, geometry, properties: f.properties });
+      }
+      if (!list.length) continue;
+      const prev = out.get(layer.name);
+      if (prev) prev.push(...list); else out.set(layer.name, list);
+    }
+  }
+  return out;
+}
+
+function dedupeRounded(pts: Pt[], closed: boolean): Pt[] {
+  const out: Pt[] = [];
+  for (const [x0, y0] of pts) {
+    const x = Math.round(x0), y = Math.round(y0), q = out[out.length - 1];
+    if (!q || q[0] !== x || q[1] !== y) out.push([x, y]);
+  }
+  if (closed && out.length > 1 && out[0][0] === out[out.length - 1][0] && out[0][1] === out[out.length - 1][1]) out.pop();
+  return out;
+}
