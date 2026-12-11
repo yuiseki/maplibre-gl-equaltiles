@@ -1,4 +1,4 @@
-import { addProtocol, GlobeControl, Map as MaplibreMap, NavigationControl, setWorkerUrl } from "maplibre-gl";
+import { addProtocol, GlobeControl, Map as MaplibreMap, NavigationControl, prewarm, setWorkerUrl } from "maplibre-gl";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { Protocol } from "../src/index.ts";
@@ -6,6 +6,8 @@ import { buildingsBundle, equalTilesStyle } from "./style.ts";
 
 // maplibre-gl v6 under a bundler needs the worker URL, or it silently draws only the background.
 setWorkerUrl(workerUrl);
+// ?prewarm=1 starts MapLibre's own worker pool before the map is made (for the benchmark).
+if (new URLSearchParams(location.search).get("prewarm") === "1") prewarm();
 
 // The OSM base bundle stores "earth" (land) only down to order 9; finer tiles inherit it from there.
 const params = new URLSearchParams(location.search);
@@ -26,7 +28,8 @@ addProtocol("equaltiles", protocol.tile);
 
 const map = new MaplibreMap({
   container: "map",
-  style: equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`),
+  // ?style=<url> shows another style instead (a Mercator baseline for the benchmark).
+  style: params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`),
   center: [139.767, 35.681],
   zoom: 10,
   hash: true,
