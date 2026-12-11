@@ -126,7 +126,7 @@ The tiles are drawn as they are, so the map cannot undo it.
 | Option | Default | Meaning |
 |---|---|---|
 | `layerMaxOrder` | `{}` | Deepest HEALPix order that holds each layer. A bundle may stop storing a layer at some order and expect readers to take it from the parent tiles; deeper zooms then read that layer from the coarser tiles. |
-| `orderOffset` | `-0.5` | Shift the HEALPix order used for each zoom. The default rounds down, as the HEALPix page does; `0` rounds to the nearest (on half the zooms one order finer, 4x the tiles), `+1` reads tiles twice as fine again. The example takes `?orderoffset=`. |
+| `orderOffset` | `-0.5` | Shift the HEALPix order used for each zoom. The default rounds down, as the HEALPix page does; `0` rounds to the nearest (on half the zooms one order finer, 4x the tiles), `+1` reads tiles twice as fine again. Fractional values are supported. The example takes `?orderoffset=`. |
 | `overview` | `{ minZoom: 0 }` | Zooms below the bundle's own range (Mercator z < minOrder + 2, HEALPix grid z < minOrder + 3) are built from the coarsest order by merging many tiles. `layers` keeps only those layers there (for the OSM base bundle, `["earth"]` keeps the world view light). `false` leaves those zooms empty, except Mercator z = minOrder + 1, drawn straight from the coarsest tiles. Bundles that start finer than order 6 (the building bundles start at 12) never get an overview. |
 | `wholeFeatures` | `false` | The bundle keeps each feature whole in the tile that holds its centroid, so features reach into neighbouring tiles. Each output tile then also reads the neighbours and clips what reaches in. Set it for the building bundles. |
 | `layerMinOrder` | `{}` | Shallowest order that holds each layer. Coarser zooms read the layer from that order, merged, keeping polygons of at least `floorMinArea` square pixels (default 36), and skip it past `floorMaxTiles` tiles (default 64). |
@@ -252,6 +252,20 @@ A HEALPix tile of order k is about sqrt(π/3)/2^k Earth radii wide; a Mercator t
 2π·cos(lat)/2^z wide. The plugin picks the k that makes them the same size, about z − 2.6 at the
 equator, rounded down (`orderOffset`), clamped to the bundle's `minOrder`..`maxOrder`. The tiles that overlap a Mercator tile
 are found by walking HEALPix neighbours from the tile under its centre (usually 4 to 14 tiles).
+
+To override the order offset for one bundle after construction, use
+`protocol.setOrderOffset(bundleUrl, offset)`. Pass the bundle URL without the `equaltiles://`
+prefix, and omit the offset to restore the constructor setting. Already queued requests retain
+their original offset. The override applies to reprojected vector tiles.
+
+Reload the MapLibre source so it requests tiles again. For example, with a vector source using
+the bundle URL from the first example:
+
+```js
+const bundle = "https://tiles.equaltiles.org/osm-world-base-mlt";
+protocol.setOrderOffset(bundle, -0.75);
+map.getSource("osm").setUrl(`equaltiles://${bundle}`);
+```
 
 ## Loading bundles in turn, nearest the centre first
 

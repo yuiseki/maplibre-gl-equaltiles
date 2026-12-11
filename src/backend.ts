@@ -7,13 +7,13 @@ export interface Backend {
    * One Mercator tile (MVT bytes, possibly empty; PNG for elevation). `onFetched` is called when its
    * data has been downloaded, before it is built (elevation: when it is done).
    */
-  tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<ArrayBuffer>;
+  tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void, orderOffset?: number): Promise<ArrayBuffer>;
   /** One grid tile of the HEALPix CRS (MVT bytes, possibly empty; PNG for elevation). */
   healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<ArrayBuffer>;
   /** The bundle's index.json. */
   index(base: string): Promise<EqualTilesIndex>;
   /** Builds Mercator tile z/x/y (grid tile with `healpix`) and keeps it, without sending it back (for a later request). */
-  prefetch(base: string, z: number, x: number, y: number, healpix?: boolean): Promise<void>;
+  prefetch(base: string, z: number, x: number, y: number, healpix?: boolean, orderOffset?: number): Promise<void>;
 }
 
 /** Runs everything in the calling thread. Used in Node, in tests, and inside each worker. */
@@ -46,9 +46,9 @@ export class LocalBackend implements Backend {
     this.archives.set(archive.baseUrl, archive);
   }
 
-  async tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<ArrayBuffer> {
+  async tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void, orderOffset?: number): Promise<ArrayBuffer> {
     const dem = await this.dem(base);
-    const b = dem ? await dem.mercatorTile(z, x, y, signal) : await this.archive(base).mercatorTile(z, x, y, signal, onFetched);
+    const b = dem ? await dem.mercatorTile(z, x, y, signal) : await this.archive(base).mercatorTile(z, x, y, signal, onFetched, orderOffset);
     if (dem) onFetched?.();
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   }
@@ -60,10 +60,10 @@ export class LocalBackend implements Backend {
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   }
 
-  async prefetch(base: string, z: number, x: number, y: number, healpix = false): Promise<void> {
+  async prefetch(base: string, z: number, x: number, y: number, healpix = false, orderOffset?: number): Promise<void> {
     const dem = await this.dem(base);
     if (healpix) { if (dem) await dem.healpixTile(z, x, y); else await this.archive(base).healpixTile(z, x, y); return; }
-    if (dem) await dem.mercatorTile(z, x, y); else await this.archive(base).mercatorTile(z, x, y);
+    if (dem) await dem.mercatorTile(z, x, y); else await this.archive(base).mercatorTile(z, x, y, undefined, undefined, orderOffset);
   }
 
   index(base: string): Promise<EqualTilesIndex> {
@@ -74,8 +74,8 @@ export class LocalBackend implements Backend {
 /** Messages between the page and a worker. */
 export type WorkerRequest =
   | { type: "init"; options: Omit<ArchiveOptions, "readTile" | "index"> }
-  | { type: "tile" | "healpixTile"; id: number; base: string; z: number; x: number; y: number }
-  | { type: "index" | "prefetch"; id: number; base: string; z?: number; x?: number; y?: number; healpix?: boolean }
+  | { type: "tile" | "healpixTile"; id: number; base: string; z: number; x: number; y: number; orderOffset?: number }
+  | { type: "index" | "prefetch"; id: number; base: string; z?: number; x?: number; y?: number; healpix?: boolean; orderOffset?: number }
   | { type: "cancel"; id: number };
 
 export type WorkerResponse =
@@ -97,13 +97,13 @@ export function createWorkerHandler(
     running.set(msg.id, ac);
     try {
       if (msg.type === "tile") {
-        const data = await backend.tile(msg.base, msg.z, msg.x, msg.y, ac.signal, () => post({ id: msg.id, fetched: true }));
+        const data = await backend.tile(msg.base, msg.z, msg.x, msg.y, ac.signal, () => post({ id: msg.id, fetched: true }), msg.orderOffset);
         post({ id: msg.id, ok: true, data }, [data]);
       } else if (msg.type === "healpixTile") {
         const data = await backend.healpixTile(msg.base, msg.z, msg.x, msg.y, ac.signal, () => post({ id: msg.id, fetched: true }));
         post({ id: msg.id, ok: true, data }, [data]);
       } else if (msg.type === "prefetch") {
-        await backend.prefetch(msg.base, msg.z!, msg.x!, msg.y!, msg.healpix);
+        await backend.prefetch(msg.base, msg.z!, msg.x!, msg.y!, msg.healpix, msg.orderOffset);
         post({ id: msg.id, ok: true, data: new ArrayBuffer(0) });
       } else {
         post({ id: msg.id, ok: true, data: await backend.index(msg.base) });
@@ -203,16 +203,16 @@ export class WorkerBackend implements Backend {
     });
   }
 
-  async tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<ArrayBuffer> {
-    return this.send(await this.route(base, z, x, y), { type: "tile", id: this.nextId++, base, z, x, y }, signal, onFetched);
+  async tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void, orderOffset?: number): Promise<ArrayBuffer> {
+    return this.send(await this.route(base, z, x, y), { type: "tile", id: this.nextId++, base, z, x, y, orderOffset }, signal, onFetched);
   }
 
   async healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<ArrayBuffer> {
     return this.send(await this.route(base, z, x, y), { type: "healpixTile", id: this.nextId++, base, z, x, y }, signal, onFetched);
   }
 
-  async prefetch(base: string, z: number, x: number, y: number, healpix = false): Promise<void> {
-    await this.send(await this.route(base, z, x, y), { type: "prefetch", id: this.nextId++, base, z, x, y, healpix });
+  async prefetch(base: string, z: number, x: number, y: number, healpix = false, orderOffset?: number): Promise<void> {
+    await this.send(await this.route(base, z, x, y), { type: "prefetch", id: this.nextId++, base, z, x, y, healpix, orderOffset });
   }
 
   index(base: string): Promise<EqualTilesIndex> {

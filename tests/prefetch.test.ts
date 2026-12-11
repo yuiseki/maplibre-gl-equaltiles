@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { EqualTilesArchive, type EqualTilesIndex } from "../src/archive.ts";
 import type { Backend } from "../src/backend.ts";
 import { Protocol, prefetchTiles } from "../src/protocol.ts";
@@ -105,6 +105,43 @@ async function drain(pending: (() => void)[]) {
 }
 
 describe("Protocol prefetch", () => {
+  it("drops obsolete queued prefetches and warms the same coordinates after an offset change", async () => {
+    vi.useFakeTimers();
+    try {
+      const base = "https://example.test/b";
+      const prefetch = vi.fn<Backend["prefetch"]>(async () => {});
+      const p = new Protocol({ workers: 0, prefetch: { minZoom: 9, idleMs: 20 } });
+      (p as unknown as { backend: Backend }).backend = {
+        tile: async () => new ArrayBuffer(0),
+        healpixTile: async () => new ArrayBuffer(0),
+        index: async () => index,
+        prefetch,
+      };
+      const request = () => p.tile({ url: `equaltiles://${base}/10/909/403` });
+      const original = request();
+      await vi.advanceTimersByTimeAsync(1);
+      await original;
+      p.setOrderOffset(base, 0.75);
+      await vi.runAllTimersAsync();
+      expect(prefetch).not.toHaveBeenCalled();
+
+      const updated = request();
+      await vi.runAllTimersAsync();
+      await updated;
+      expect(prefetch).toHaveBeenCalledTimes(4);
+      expect(prefetch).toHaveBeenCalledWith(base, 9, 454, 201, false, 0.75);
+
+      p.setOrderOffset(base);
+      const restored = request();
+      await vi.runAllTimersAsync();
+      await restored;
+      expect(prefetch).toHaveBeenCalledTimes(8);
+      expect(prefetch).toHaveBeenCalledWith(base, 9, 454, 201, false, undefined);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("prefetches the ancestors after the requested tiles are done", async () => {
     const f = fakeBackend();
     const p = new Protocol({ workers: 0, prefetch: { minZoom: 8, parallel: 1, idleMs: 0 } });

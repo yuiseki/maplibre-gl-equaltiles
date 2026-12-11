@@ -63,6 +63,7 @@ export function prefetchTiles(z: number, x: number, y: number, minZoom: number):
 
 const ZXY = /^(.*)\/(\d+)\/(\d+)\/(\d+)(?:\.[a-z]+)?$/;
 const trim = (u: string) => u.replace(/\/+$/, "");
+const prefetchTag = (base: string, healpix: boolean, orderOffset?: number) => JSON.stringify([base, healpix, orderOffset]) + "/";
 
 /**
  * Register with `maplibregl.addProtocol("equaltiles", protocol.tile)`.
@@ -75,6 +76,7 @@ export class Protocol {
   readonly backend: Backend;
   private local?: LocalBackend;
   private readonly archiveOptions: Omit<ArchiveOptions, "readTile" | "index">;
+  private readonly orderOffsets = new Map<string, number>();
   private readonly prefetchMinZoom: number | false;
   /** Tile requests from the map not yet answered; prefetching waits until there are none. */
   private active = 0;
@@ -82,7 +84,7 @@ export class Protocol {
   private readonly prefetchParallel: number;
   private readonly prefetchIdleMs: number;
   private prefetchTimer?: ReturnType<typeof setTimeout>;
-  private readonly prefetchQueue: { base: string; z: number; x: number; y: number; healpix: boolean }[] = [];
+  private readonly prefetchQueue: { base: string; z: number; x: number; y: number; healpix: boolean; orderOffset?: number }[] = [];
   private readonly prefetchSeen = new Set<string>();
   /** Tiles started and not yet answered, by bundle priority. */
   private readonly running = new Map<number, number>();
@@ -114,7 +116,28 @@ export class Protocol {
 
   /** The options that apply to one bundle (its `bundles` entry over the general ones). */
   optionsFor(base: string): Omit<ArchiveOptions, "readTile" | "index"> {
-    return { ...this.archiveOptions, ...(this.archiveOptions.bundles?.[base] ?? {}) };
+    base = trim(base);
+    const options = { ...this.archiveOptions, ...(this.archiveOptions.bundles?.[base] ?? {}) };
+    const override = this.orderOffsets.get(base);
+    return override === undefined ? options : { ...options, orderOffset: override };
+  }
+
+  /**
+   * Set the Mercator vector order offset for future requests to one bundle.
+   * Omit the offset to restore the configured value. Reload the MapLibre source after changing it.
+   */
+  setOrderOffset(bundleUrl: string, offset?: number): void {
+    if (offset !== undefined && !Number.isFinite(offset)) throw new RangeError("EqualTiles: orderOffset must be finite");
+    const base = trim(bundleUrl);
+    if (this.orderOffsets.get(base) === offset) return;
+    if (offset === undefined) this.orderOffsets.delete(base);
+    else this.orderOffsets.set(base, offset);
+    for (let i = this.prefetchQueue.length - 1; i >= 0; i--) {
+      const entry = this.prefetchQueue[i];
+      if (entry.base !== base || entry.healpix) continue;
+      this.prefetchQueue.splice(i, 1);
+      this.prefetchSeen.delete(`${prefetchTag(base, false, entry.orderOffset)}${entry.z}/${entry.x}/${entry.y}`);
+    }
   }
 
   /** Adds an archive made elsewhere (for example with a custom tile reader). Only without workers. */
@@ -144,6 +167,7 @@ export class Protocol {
     this.active++;
     clearTimeout(this.prefetchTimer);
     const priority = this.optionsFor(base).priority ?? 0;
+    const orderOffset = healpix ? undefined : this.orderOffsets.get(base);
     let holding = false;
     // A tile holds back later bundles until its data is downloaded (not until it is built).
     const release = () => {
@@ -157,8 +181,8 @@ export class Protocol {
       holding = true;
       const data = healpix
         ? await this.backend.healpixTile(base, +z, +x, +y, abortController?.signal, release)
-        : await this.backend.tile(base, +z, +x, +y, abortController?.signal, release);
-      this.planPrefetch(base, +z, +x, +y, healpix);
+        : await this.backend.tile(base, +z, +x, +y, abortController?.signal, release, orderOffset);
+      if (healpix || this.orderOffsets.get(base) === orderOffset) this.planPrefetch(base, +z, +x, +y, healpix, orderOffset);
       return { data };
     } finally {
       release();
@@ -227,13 +251,13 @@ export class Protocol {
   }
 
   /** Queues the tiles a zoom-out from z/x/y will want, in front of older ones. */
-  private planPrefetch(base: string, z: number, x: number, y: number, healpix: boolean): void {
+  private planPrefetch(base: string, z: number, x: number, y: number, healpix: boolean, orderOffset?: number): void {
     if (this.prefetchMinZoom === false) return;
-    const tag = `${healpix ? "h" : "m"}|${base}|`;
+    const tag = prefetchTag(base, healpix, orderOffset);
     this.prefetchSeen.add(`${tag}${z}/${x}/${y}`);
     const fresh = prefetchTiles(z, x, y, this.prefetchMinZoom)
       .filter(([tz, tx, ty]) => !this.prefetchSeen.has(`${tag}${tz}/${tx}/${ty}`))
-      .map(([tz, tx, ty]) => { this.prefetchSeen.add(`${tag}${tz}/${tx}/${ty}`); return { base, z: tz, x: tx, y: ty, healpix }; });
+      .map(([tz, tx, ty]) => { this.prefetchSeen.add(`${tag}${tz}/${tx}/${ty}`); return { base, z: tz, x: tx, y: ty, healpix, orderOffset }; });
     this.prefetchQueue.unshift(...fresh);
     // Nearest zoom first across all queued tiles: a small zoom-out is the likeliest.
     this.prefetchQueue.sort((a, b) => b.z - a.z);
@@ -250,7 +274,11 @@ export class Protocol {
         try {
           const idx = await this.backend.index(t.base);
           const min = t.healpix ? this.healpixMinZoomFor(t.base, idx) : this.minZoomFor(t.base, idx);
-          if (idx.kind === "raster-dem" || t.z >= min) await this.backend.prefetch(t.base, t.z, t.x, t.y, t.healpix);
+          if (!t.healpix && this.orderOffsets.get(t.base) !== t.orderOffset) {
+            this.prefetchSeen.delete(`${prefetchTag(t.base, false, t.orderOffset)}${t.z}/${t.x}/${t.y}`);
+          } else if (idx.kind === "raster-dem" || t.z >= min) {
+            await this.backend.prefetch(t.base, t.z, t.x, t.y, t.healpix, t.orderOffset);
+          }
         } catch { /* a failed prefetch only means the tile is built when asked for */ }
         this.prefetching--;
         this.pumpPrefetch();
