@@ -29,17 +29,20 @@ describe("EqualTilesArchive output cache", () => {
 });
 
 describe("prefetchTiles", () => {
-  it("lists ancestors nearest first, each with its neighbours, down to minZoom", () => {
+  it("lists ancestors nearest first, each with the 3 neighbours on the side the tile lies, down to minZoom", () => {
     const t = prefetchTiles(10, 909, 403, 7);
-    expect(t.slice(0, 9).every(([z]: number[]) => z === 9)).toBe(true);
-    expect(t[0]).toEqual([9, 454, 201]);
-    expect(t.map(([z]: number[]) => z)).toEqual([...Array(9).fill(9), ...Array(9).fill(8), ...Array(9).fill(7)]);
-    expect(t).toContainEqual([7, 112, 49]);
+    expect(t.map(([z]: number[]) => z)).toEqual([...Array(4).fill(9), ...Array(4).fill(8), ...Array(4).fill(7)]);
+    // 909/403 is in the lower right quarter of 454/201: the 2x2 block towards +x, +y.
+    expect(t.slice(0, 4)).toEqual([[9, 454, 201], [9, 455, 201], [9, 454, 202], [9, 455, 202]]);
+    // At z8, 909 lies at x = 227.375: towards -x.
+    expect(t.slice(4, 8).map(([, x]: number[]) => x).sort()).toEqual([226, 226, 227, 227]);
   });
   it("wraps x around the antimeridian and drops rows off the map", () => {
     const t = prefetchTiles(2, 0, 0, 1);
     expect(t[0]).toEqual([1, 0, 0]);
-    expect([...t].sort()).toEqual([[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]);
+    expect([...t].sort()).toEqual([[1, 0, 0], [1, 1, 0]]);
+    const w = prefetchTiles(3, 0, 5, 2);
+    expect(w.map(([, x]: number[]) => x).sort()).toEqual([0, 0, 3, 3]);
   });
 });
 
@@ -85,9 +88,9 @@ describe("Protocol prefetch", () => {
     await req2;
     await drain(f.pending);
     const keys = f.calls.map((c) => c.key);
-    // z9: the 3x3 around 454/201 and around 455/201 share 6 tiles, asked once: 12.
-    expect(keys.filter((k) => k.startsWith("9/")).length).toBe(12);
-    expect(keys.filter((k) => k.startsWith("8/")).length).toBe(9);
+    // z9: both tiles pick the same 2x2 block; z8: 909 looks to -x, 910 to +x: 3 x 2, asked once.
+    expect(keys.filter((k) => k.startsWith("9/")).length).toBe(4);
+    expect(keys.filter((k) => k.startsWith("8/")).length).toBe(6);
     expect(keys.some((k) => k.startsWith("7/"))).toBe(false);
   });
   it("builds `parallel` tiles at once", async () => {
@@ -99,7 +102,7 @@ describe("Protocol prefetch", () => {
     f.pending.shift()!();
     await req;
     for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
-    expect(f.calls.length).toBe(1 + 3);
+    expect(f.calls.length).toBe(1 + 3); // 3 of the 8 queued
   });
 
   it("waits idleMs after the last request before it starts", async () => {

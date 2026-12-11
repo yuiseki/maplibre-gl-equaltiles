@@ -19,8 +19,8 @@ export interface ProtocolOptions extends Omit<ArchiveOptions, "readTile" | "inde
   createWorker?: () => WorkerLike;
   /**
    * When no tile is being loaded, build the tiles a zoom-out will ask for: the ancestors of every
-   * tile drawn, down to `minZoom` (and never below the bundle's own minimum), each with its 8
-   * neighbours, nearest zoom first. EqualTiles keep coarse data in the coarse tiles only, so a
+   * tile drawn, down to `minZoom` (and never below the bundle's own minimum), each with the 3
+   * neighbours on the side the tile lies (a 2x2 block), nearest zoom first. EqualTiles keep coarse data in the coarse tiles only, so a
    * zoom-out otherwise waits for large tiles. `parallel` tiles are built at once, starting `idleMs`
    * after the last tile the map asked for (so a zoom-in right after a stop is not slowed). `false`
    * turns it off. Default `{ minZoom: 4, parallel: 16, idleMs: 500 }`.
@@ -29,15 +29,18 @@ export interface ProtocolOptions extends Omit<ArchiveOptions, "readTile" | "inde
 }
 
 /**
- * Tiles to prefetch for Mercator tile z/x/y: its ancestor at each zoom from z - 1 down to minZoom,
- * with that ancestor's 8 neighbours (x wraps around the world, rows off the map are left out).
+ * Tiles to prefetch for Mercator tile z/x/y: at each zoom from z - 1 down to minZoom, the 2x2 block
+ * of tiles around the ancestor's quarter that holds this tile (what a zoom-out centred near it
+ * shows). x wraps around the world; rows off the map are left out.
  */
 export function prefetchTiles(z: number, x: number, y: number, minZoom: number): [number, number, number][] {
   const out: [number, number, number][] = [];
   for (let j = z - 1; j >= Math.max(0, minZoom); j--) {
-    const n = 2 ** j, ax = x >> (z - j), ay = y >> (z - j), seen = new Set<string>();
-    for (const [dx, dy] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]]) {
-      const tx = (((ax + dx) % n) + n) % n, ty = ay + dy;
+    const n = 2 ** j, s = 2 ** (z - j), ax = Math.floor(x / s), ay = Math.floor(y / s);
+    const dx = (x + 0.5) / s - ax < 0.5 ? -1 : 1, dy = (y + 0.5) / s - ay < 0.5 ? -1 : 1;
+    const seen = new Set<string>();
+    for (const [ox, oy] of [[0, 0], [dx, 0], [0, dy], [dx, dy]]) {
+      const tx = (((ax + ox) % n) + n) % n, ty = ay + oy;
       if (ty < 0 || ty >= n || seen.has(`${tx}/${ty}`)) continue;
       seen.add(`${tx}/${ty}`);
       out.push([j, tx, ty]);
