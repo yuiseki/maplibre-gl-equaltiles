@@ -225,8 +225,10 @@ The format (`hpxd`) is described on the data set card of `KenjiYoshida/equaltile
 Norder 3 down a tile keeps only its difference from the parent stretched 2x, in steps of
 2·tol + 1 metres. So a tile is decoded from Norder 2 down; the plugin asks for a tile and all its
 ancestors at once, then decodes top-down and keeps the decoded tiles. Each Mercator tile reads the
-order whose pixels are about as fine as its own (`demOrderFor`), and where that order is missing
-(the sea past Norder 5, everywhere but Japan past Norder 9) the finest ancestor stands in.
+order whose pixels are about as fine as its own (`demOrderFor`, rounded up: never coarser), and
+where that order is missing (the sea past Norder 5, everywhere but Japan past Norder 9) the finest
+ancestor stands in. `dem: { orderOffset: -1 }` reads the coarser neighbour instead, about a quarter
+as many tiles (the example takes `?demorderoffset=-1`).
 
 Details checked against the live data, beyond the card:
 

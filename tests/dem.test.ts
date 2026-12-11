@@ -141,6 +141,12 @@ describe("demOrderFor", () => {
     expect(demOrderFor(14, yOf(14, 35.36), 512, 512, 10)).toBe(10);
     expect(demOrderFor(0, 0, 512, 512, 10)).toBe(0);
   });
+  it("shifts the order by offset before rounding up, never below 0", () => {
+    // -1 picks the coarser neighbour: Norder 9 (24.9 m) for 15.6 m pixels, like the HEALPix page.
+    expect(demOrderFor(12, yOf(12, 35.36), 512, 512, 12, -1)).toBe(9);
+    expect(demOrderFor(12, yOf(12, 35.36), 512, 512, 12, 1)).toBe(11);
+    expect(demOrderFor(0, 0, 512, 512, 10, -3)).toBe(0);
+  });
 });
 
 describe("DemArchive", () => {

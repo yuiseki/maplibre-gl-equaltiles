@@ -128,14 +128,15 @@ export function terrariumOf(h: number, out: Uint8Array, i: number): void {
 
 /**
  * The Norder whose pixels are about as fine as the pixels of Mercator tile z/x/y drawn `tileSize`
- * wide (at the tile's middle latitude), for DEM tiles `width` pixels wide.
+ * wide (at the tile's middle latitude), for DEM tiles `width` pixels wide. `offset` shifts it
+ * before rounding up: -1 takes the coarser neighbour, pixels up to twice as wide as the screen's.
  */
-export function demOrderFor(z: number, y: number, tileSize: number, width: number, maxOrder: number): number {
+export function demOrderFor(z: number, y: number, tileSize: number, width: number, maxOrder: number, offset = 0): number {
   const n = 2 ** z;
   const lat = Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 0.5)) / n)));
   // Norder 0 pixel edge over the Mercator pixel: sqrt(pi / 3) R / width over 2 pi R cos(lat) / (tileSize n).
   const ratio = (Math.sqrt(Math.PI / 3) * tileSize * n) / (width * 2 * Math.PI * Math.cos(lat));
-  return Math.max(0, Math.min(maxOrder, Math.ceil(Math.log2(ratio) - 1e-9)));
+  return Math.max(0, Math.min(maxOrder, Math.ceil(Math.log2(ratio) + offset - 1e-9)));
 }
 
 export type DemIndex = EqualTilesIndex;
@@ -147,6 +148,11 @@ export interface DemOptions {
   cacheTiles?: number;
   /** Finished Mercator tiles kept (about 0.8 MB each at 512 px). Default 32. */
   cacheOutput?: number;
+  /**
+   * Shift of the order used for each Mercator tile. Default 0: the coarsest order whose pixels are
+   * no wider than the Mercator pixels. -1 reads about a quarter as many tiles.
+   */
+  orderOffset?: number;
 }
 
 /** A decoded DEM tile: heights to draw (where not valid: stretched from the parent) and the validity. */
@@ -160,6 +166,7 @@ interface Grid {
 /** Turns an EqualTiles elevation bundle into Web Mercator Terrarium PNG tiles. */
 export class DemArchive {
   private readonly tileSize: number;
+  private readonly orderOffset: number;
   private readonly cacheTiles: number;
   private readonly cacheOutput: number;
   private readonly grids = new Map<string, Promise<Grid | null>>();
@@ -168,6 +175,7 @@ export class DemArchive {
 
   constructor(private readonly read: RawTileReader, private readonly index: Promise<DemIndex>, options: DemOptions = {}) {
     this.tileSize = options.tileSize ?? 512;
+    this.orderOffset = options.orderOffset ?? 0;
     this.cacheTiles = options.cacheTiles ?? 64;
     this.cacheOutput = options.cacheOutput ?? 32;
   }
@@ -299,7 +307,7 @@ export class DemArchive {
   private async buildMercatorTile(z: number, x: number, y: number): Promise<Uint8Array> {
     const idx = await this.index;
     const W = idx.width ?? 512, S = this.tileSize, n = 2 ** z;
-    const k = demOrderFor(z, y, S, W, idx.maxOrder);
+    const k = demOrderFor(z, y, S, W, idx.maxOrder, this.orderOffset);
     const tilesPerFace = 2 ** k, N = tilesPerFace * W, last = N - 1;
     const tileKey = (face: number, tx: number, ty: number) => (face * tilesPerFace + ty) * tilesPerFace + tx;
     // Pass 1: where each pixel falls, in face pixel coordinates at Norder k; which tiles that needs.

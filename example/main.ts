@@ -35,6 +35,8 @@ const protocol = new Protocol({
   // ?orderoffset=-0.5 rounds the HEALPix order down instead of to the nearest, as the HEALPix page
   // does: about half the source data, with the finer roads and names appearing half a zoom later.
   ...(params.has("orderoffset") ? { orderOffset: Number(params.get("orderoffset")) } : {}),
+  // ?demorderoffset=-1 does the same for elevation, whose order is rounded up by default.
+  ...(params.has("demorderoffset") ? { dem: { orderOffset: Number(params.get("demorderoffset")) } } : {}),
   layerMaxOrder: { earth: 9 },
   overview: { layers: ["earth"] },
   workers,
