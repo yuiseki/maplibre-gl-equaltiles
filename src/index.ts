@@ -18,3 +18,6 @@ export { encodeMvt } from "./mvt.js";
 export { reprojectLayers } from "./reproject.js";
 export { healpixCrs, gridToTile, lonLatToPlane, planeToLonLat, FACE_OFFSET, FACE_METRES, GRID_ZOOM_OFFSET } from "./healpix-crs.js";
 export { flipLayers } from "./native.js";
+export { DemArchive, demOrderFor, parseHpxd, predictChild, heightsOf, inflateRaw, terrariumOf } from "./dem.js";
+export type { DemOptions, HpxdTile } from "./dem.js";
+export { encodePng } from "./png.js";

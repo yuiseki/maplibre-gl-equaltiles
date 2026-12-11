@@ -147,7 +147,7 @@ export class Protocol {
       void (async () => {
         try {
           const idx = await this.backend.index(t.base);
-          if (t.z >= this.minZoomFor(t.base, idx)) await this.backend.prefetch(t.base, t.z, t.x, t.y);
+          if (idx.kind === "raster-dem" || t.z >= this.minZoomFor(t.base, idx)) await this.backend.prefetch(t.base, t.z, t.x, t.y);
         } catch { /* a failed prefetch only means the tile is built when asked for */ }
         this.prefetching--;
         this.pumpPrefetch();
@@ -192,6 +192,10 @@ export class Protocol {
   async tileJson(baseUrl: string): Promise<Record<string, unknown>> {
     const base = trim(baseUrl);
     const idx = await this.backend.index(base);
+    if (idx.kind === "raster-dem") {
+      // Terrarium PNG tiles; past maxOrder + 2 even the equator needs nothing finer.
+      return { tilejson: "3.0.0", tiles: [`${this.scheme}://${base}/{z}/{x}/{y}`], minzoom: 0, maxzoom: idx.maxOrder + 2, attribution: idx.attribution, encoding: "terrarium" };
+    }
     return {
       tilejson: "3.0.0",
       tiles: [`${this.scheme}://${base}/{z}/{x}/{y}`],

@@ -1,8 +1,8 @@
-import { addProtocol, GlobeControl, Map as MaplibreMap, NavigationControl, prewarm, setWorkerCount, setWorkerUrl } from "maplibre-gl";
+import { addProtocol, GlobeControl, Map as MaplibreMap, NavigationControl, prewarm, setWorkerCount, setWorkerUrl, TerrainControl } from "maplibre-gl";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { Protocol } from "../src/index.ts";
-import { buildingsBundle, equalTilesStyle, plusBundle } from "./style.ts";
+import { buildingsBundle, demBundle, equalTilesStyle, plusBundle } from "./style.ts";
 
 // maplibre-gl v6 under a bundler needs the worker URL, or it silently draws only the background.
 setWorkerUrl(workerUrl);
@@ -19,6 +19,7 @@ const workers = params.has("workers") ? Number(params.get("workers")) : undefine
 const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";
 const buildings = buildingsBundle(params);
 const plus = plusBundle(params);
+const dem = demBundle(params);
 
 // Below z6 the base bundle has no tiles of its own size: build those zooms from order 4, land only.
 // Each building is stored whole in the tile holding its centroid, so building tiles read their neighbours.
@@ -52,7 +53,9 @@ if (params.get("trace") === "1") {
 } else addProtocol("equaltiles", protocol.tile);
 
 // ?labels=0 hides place names (for measuring what labels cost).
-const style = params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0", plus && `equaltiles://${plus}`);
+const style = params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0", plus && `equaltiles://${plus}`, dem && `equaltiles://${dem}`);
+// ?terrain=1 starts with 3D terrain on (the terrain button toggles it).
+if (dem && params.get("terrain") === "1" && typeof style !== "string") style.terrain = { source: "dem-terrain", exaggeration: 1 };
 if (params.get("labels") === "0" && typeof style !== "string") style.layers = style.layers.filter((l) => l.type !== "symbol");
 
 const map = new MaplibreMap({
@@ -61,10 +64,13 @@ const map = new MaplibreMap({
   style,
   center: [139.767, 35.681],
   zoom: 10,
+  // Mountains read best from the side (a hash with a pitch above maxPitch is ignored whole).
+  maxPitch: 85,
   hash: true,
 });
 map.addControl(new NavigationControl());
 map.addControl(new GlobeControl());
+if (dem) map.addControl(new TerrainControl({ source: "dem-terrain", exaggeration: 1 }));
 const show = () => { document.getElementById("zoom")!.textContent = `z${map.getZoom().toFixed(1)}`; };
 map.on("zoomend", show);
 show();

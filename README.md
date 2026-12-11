@@ -114,6 +114,7 @@ new Map({
 | `cacheVertices` | `8000000` | Vertices kept in the cache of projected tiles (8 bytes each). |
 | `cacheSize` | `256` | Decoded EqualTiles tiles kept in memory, shared by neighbouring Mercator tiles. |
 | `buffer` | `64` | Clip buffer around each Mercator tile, in tile units (extent 4096). |
+| `dem` | `{ tileSize: 512, cacheTiles: 64, cacheOutput: 32 }` | Elevation bundles: width of the Terrarium tiles made, decoded DEM tiles kept (about 1.3 MB each), finished tiles kept. |
 | `scheme` | `"equaltiles"` | The protocol name used in URLs. |
 | `workers` | `1` | Web Workers that fetch, decode, reproject and encode. `0` does the work on the calling thread (the default in Node). Neighbouring tiles go to the same worker so they share its cache. |
 | `createWorker` | bundled | Makes one worker. The package ships its worker inlined (a Blob URL); pass your own if a Content Security Policy forbids that. |
@@ -162,6 +163,46 @@ const protocol = new Protocol({ layerMaxOrder: { earth: 9 }, bundles: { [buildin
 
 The example takes `?buildings=osm` (default), `?buildings=overture`, a bundle URL, or `?buildings=none`.
 
+## Elevation (hill shading and 3D terrain)
+
+An elevation bundle (`"kind": "raster-dem"` in its `index.json`), such as
+`https://tiles.equaltiles.org/dem-world`, is answered with Web Mercator Terrarium PNG tiles, so it
+works as a `raster-dem` source for `hillshade` layers and for `terrain`:
+
+```ts
+const dem = "equaltiles://https://tiles.equaltiles.org/dem-world";
+// sources:
+//   dem:           { type: "raster-dem", url: dem, tileSize: 512, encoding: "terrarium" }
+//   "dem-terrain": { type: "raster-dem", url: dem, tileSize: 512, encoding: "terrarium" }
+// layer:   { id: "hillshade", type: "hillshade", source: "dem" }
+// terrain: { source: "dem-terrain", exaggeration: 1 }
+```
+
+Two sources for the same bundle, as MapLibre recommends for hill shading plus terrain, cost no
+extra work: the plugin builds each tile once.
+
+The format (`hpxd`) is described on the data set card of `KenjiYoshida/equaltiles-dem`: from
+Norder 3 down a tile keeps only its difference from the parent stretched 2x, in steps of
+2·tol + 1 metres. So a tile is decoded from Norder 2 down; the plugin asks for a tile and all its
+ancestors at once, then decodes top-down and keeps the decoded tiles. Each Mercator tile reads the
+order whose pixels are about as fine as its own (`demOrderFor`), and where that order is missing
+(the sea past Norder 5, everywhere but Japan past Norder 9) the finest ancestor stands in.
+
+Details checked against the live data, beyond the card:
+
+- The 2x stretch aligns pixel centres (child pixel c of a quadrant sits at parent pixel
+  W/2·(c&1) + c/2 − 0.25). The other reading gives a stair pattern and puts the top of Mt Fuji
+  at 3583 m instead of 3771 m.
+- A parent pixel without a value makes the prediction 0 (coastal pixels then decode to
+  about 0 m).
+- Japan has a Norder 10 (from GSI DEM10B) in version 2 of the format: the header has one more
+  byte, `div` (4), and heights are in steps of (2·tol + 1) / div metres, with the prediction
+  rounded to 1/div. The top of Mt Fuji then decodes to 3773 m.
+
+The example draws hill shading unless `?dem=none`; `?terrain=1` starts with 3D terrain on (or use
+the terrain button). Try `?terrain=1#12.2/35.345/138.735/-25/72` for Mt Fuji. Elevation is drawn
+in Web Mercator only, not in native mode.
+
 ## How a zoom picks a HEALPix order
 
 A HEALPix tile of order k is about sqrt(π/3)/2^k Earth radii wide; a Mercator tile of zoom z is
@@ -202,7 +243,9 @@ the Earth; fill this layer for the ocean, and keep the background for "outside".
   an outline drawn with a `line` layer on polygon edges would show the cuts.
 - Overview zooms of the OSM base bundle read every order-4 tile in view: a world view downloads
   about 10 MB once (with `overview.layers`, unused layers are still downloaded, then dropped).
-- Vector bundles only; elevation and raster bundles are not read yet.
+- Elevation bundles are read (see above), raster image bundles not yet.
+- Elevation tiles are sampled within one HEALPix face; across face edges the nearest edge pixel is
+  used, which can leave a faint seam in hill shading there.
 
 ## Develop
 

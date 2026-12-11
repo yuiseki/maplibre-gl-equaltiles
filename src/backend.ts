@@ -1,5 +1,6 @@
 /** Where the work happens: in this thread, or in Web Workers. Both answer the same two questions. */
 import { EqualTilesArchive, type ArchiveOptions, type EqualTilesIndex } from "./archive.js";
+import { DemArchive } from "./dem.js";
 
 export interface Backend {
   /** One Mercator vector tile (MVT bytes, possibly empty). */
@@ -15,7 +16,22 @@ export interface Backend {
 /** Runs everything in the calling thread. Used in Node, in tests, and inside each worker. */
 export class LocalBackend implements Backend {
   private readonly archives = new Map<string, EqualTilesArchive>();
+  private readonly dems = new Map<string, Promise<DemArchive | null>>();
   constructor(private readonly options: ArchiveOptions = {}) {}
+
+  /** The elevation reader for a bundle, or null when the bundle is not an elevation one. */
+  dem(base: string): Promise<DemArchive | null> {
+    let d = this.dems.get(base);
+    if (!d) {
+      const a = this.archive(base);
+      d = a.index().then((idx) => idx.kind === "raster-dem"
+        ? new DemArchive((f, o, x, y) => a.readRaw(f, o, x, y), Promise.resolve(idx), { ...this.options.dem, ...this.options.bundles?.[a.baseUrl]?.dem })
+        : null);
+      d.catch(() => this.dems.delete(base));
+      this.dems.set(base, d);
+    }
+    return d;
+  }
 
   archive(base: string): EqualTilesArchive {
     let a = this.archives.get(base);
@@ -28,17 +44,20 @@ export class LocalBackend implements Backend {
   }
 
   async tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
-    const b = await this.archive(base).mercatorTile(z, x, y, signal);
+    const dem = await this.dem(base);
+    const b = dem ? await dem.mercatorTile(z, x, y, signal) : await this.archive(base).mercatorTile(z, x, y, signal);
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   }
 
   async healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+    if (await this.dem(base)) throw new Error("EqualTiles: elevation bundles are drawn in Web Mercator only");
     const b = await this.archive(base).healpixTile(z, x, y, signal);
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   }
 
   async prefetch(base: string, z: number, x: number, y: number): Promise<void> {
-    await this.archive(base).mercatorTile(z, x, y);
+    const dem = await this.dem(base);
+    if (dem) await dem.mercatorTile(z, x, y); else await this.archive(base).mercatorTile(z, x, y);
   }
 
   index(base: string): Promise<EqualTilesIndex> {

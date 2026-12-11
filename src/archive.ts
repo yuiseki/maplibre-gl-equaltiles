@@ -1,4 +1,5 @@
 /** One EqualTiles bundle: index.json plus face{f}.pmtiles, read by HTTP range requests. */
+import type { DemOptions } from "./dem.js";
 import { PMTiles } from "pmtiles";
 import { BatchReader } from "./batch-reader.js";
 import { decodeTile } from "@maplibre/mlt";
@@ -26,6 +27,10 @@ export interface EqualTilesIndex {
   maxOrder: number;
   extent?: number;
   faces: { face: number; file: string; tiles?: number; bytes?: number }[];
+  /** Elevation bundles: tiles from this order down hold differences from the parent. */
+  rootOrder?: number;
+  /** Elevation and raster bundles: tile width in pixels. */
+  width?: number;
 }
 
 /** Returns the raw (decompressed) bytes of a tile, or undefined if the archive has none. */
@@ -83,6 +88,8 @@ export interface ArchiveOptions {
   wholeFeatures?: boolean;
   /** Bytes of finished Mercator tiles kept (prefetched tiles wait here). Default 64 MiB. */
   cacheTileBytes?: number;
+  /** Elevation bundles (`kind: "raster-dem"`): size of the Terrarium tiles made, and caches. */
+  dem?: DemOptions;
   /** Options for particular bundles, by bundle URL; they override the options above for that bundle. */
   bundles?: Record<string, Omit<ArchiveOptions, "readTile" | "index" | "bundles">>;
   /** Replaces the PMTiles reader, for tests or other storage. */
@@ -189,7 +196,7 @@ async function readIndex(url: string): Promise<EqualTilesIndex> {
 
 export class EqualTilesArchive {
   readonly baseUrl: string;
-  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "layerMinOrder" | "overview" | "bundles">>;
+  private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "layerMinOrder" | "overview" | "bundles" | "dem">>;
   private readonly layerMinOrder: Record<string, number>;
   private readonly decoded = new Map<string, Promise<SourceLayer[] | null>>();
   /** Finished Mercator tiles, least recently used first. */
@@ -246,6 +253,11 @@ export class EqualTilesArchive {
     let r = this.faces.get(face);
     if (!r) { r = new BatchReader(new PMTiles(`${this.baseUrl}/${entry.file}`), { maxRequests: this.opts.maxRequests }); this.faces.set(face, r); }
     return r.read(order, ix, iy);
+  }
+
+  /** The stored bytes of one tile (decompressed as PMTiles says), or undefined if there is none. */
+  readRaw(face: number, order: number, ix: number, iy: number): Promise<Uint8Array | undefined> {
+    return this.readTile(face, order, ix, iy);
   }
 
   /** Range requests made, bytes fetched and tiles read so far, over all faces. */
