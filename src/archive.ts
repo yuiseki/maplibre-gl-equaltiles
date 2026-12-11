@@ -70,6 +70,8 @@ export interface ArchiveOptions {
    * tile edges, and reading neighbours would only cost).
    */
   wholeFeatures?: boolean;
+  /** Bytes of finished Mercator tiles kept (prefetched tiles wait here). Default 64 MiB. */
+  cacheTileBytes?: number;
   /** Options for particular bundles, by bundle URL; they override the options above for that bundle. */
   bundles?: Record<string, Omit<ArchiveOptions, "readTile" | "index" | "bundles">>;
   /** Replaces the PMTiles reader, for tests or other storage. */
@@ -156,6 +158,11 @@ export class EqualTilesArchive {
   readonly baseUrl: string;
   private readonly opts: Required<Omit<ArchiveOptions, "readTile" | "index" | "layerMaxOrder" | "overview" | "bundles">>;
   private readonly decoded = new Map<string, Promise<SourceLayer[] | null>>();
+  /** Finished Mercator tiles, least recently used first. */
+  private readonly built = new Map<string, Uint8Array>();
+  private builtBytes = 0;
+  /** Mercator tiles being built; aborted only when every caller that can abort has. */
+  private readonly building = new Map<string, { promise: Promise<Uint8Array>; ac: AbortController; waiters: number; pinned: boolean }>();
   private overview: { minZoom: number; layers?: string[] } | false;
   private readonly overviewOption: ArchiveOptions["overview"];
   private cachedVertices = 0;
@@ -179,6 +186,7 @@ export class EqualTilesArchive {
       maxRequests: options.maxRequests ?? 16,
       cacheVertices: options.cacheVertices ?? 8_000_000,
       wholeFeatures: options.wholeFeatures ?? false,
+      cacheTileBytes: options.cacheTileBytes ?? 64 * 1024 * 1024,
     };
     this.overviewOption = options.overview;
     this.overview = false;
@@ -252,8 +260,55 @@ export class EqualTilesArchive {
     return { order, tiles: coverBounds(order, this.opts.wholeFeatures ? widen(b, order) : b) };
   }
 
-  /** Builds Mercator tile z/x/y as MVT bytes. An empty array means nothing to draw. */
+  /**
+   * Mercator tile z/x/y as MVT bytes (an empty array means nothing to draw). Finished tiles are kept,
+   * and a request for a tile already being built waits for that build. A build stops when all its
+   * callers have aborted; a caller without a signal (a prefetch) keeps it going.
+   */
   async mercatorTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
+    const key = `${z}/${x}/${y}`;
+    const hit = this.built.get(key);
+    if (hit) { this.built.delete(key); this.built.set(key, hit); return hit; }
+    let job = this.building.get(key);
+    if (!job) {
+      const ac = new AbortController();
+      const promise = this.buildMercatorTile(z, x, y, ac.signal).then((bytes) => { this.keep(key, bytes); return bytes; });
+      job = { promise, ac, waiters: 0, pinned: false };
+      this.building.set(key, job);
+      const done = () => { if (this.building.get(key) === job) this.building.delete(key); };
+      promise.then(done, done);
+    }
+    const j = job;
+    if (!signal) { j.pinned = true; return j.promise; }
+    signal.throwIfAborted();
+    j.waiters++;
+    return new Promise<Uint8Array>((resolve, reject) => {
+      const onAbort = () => {
+        j.waiters--;
+        if (j.waiters === 0 && !j.pinned) j.ac.abort();
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      j.promise.then((b) => { signal.removeEventListener("abort", onAbort); j.waiters--; resolve(b); }, (e) => { signal.removeEventListener("abort", onAbort); j.waiters--; reject(e); });
+    });
+  }
+
+  /** True if Mercator tile z/x/y is finished and kept. */
+  hasMercatorTile(z: number, x: number, y: number): boolean {
+    return this.built.has(`${z}/${x}/${y}`);
+  }
+
+  private keep(key: string, bytes: Uint8Array): void {
+    this.built.set(key, bytes);
+    this.builtBytes += bytes.byteLength + 64;
+    while (this.builtBytes > this.opts.cacheTileBytes && this.built.size > 1) {
+      const [k, b] = this.built.entries().next().value!;
+      this.built.delete(k);
+      this.builtBytes -= b.byteLength + 64;
+    }
+  }
+
+  private async buildMercatorTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
     const { order, tiles } = await this.plan(z, x, y);
     const idx = await this.index();
     this.overview = resolveOverview(this.overviewOption, idx.minOrder);

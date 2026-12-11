@@ -82,3 +82,24 @@ describe("WorkerBackend", () => {
     expect(used.size).toBe(4);
   });
 });
+
+describe("WorkerBackend prefetch", () => {
+  it("builds the tile in the worker that later serves it, and sends no bytes back", async () => {
+    let reads = 0;
+    const counting = () => {
+      const w: WorkerLike = { onmessage: null, postMessage: (msg) => setTimeout(() => void handle(structuredClone(msg)), 0), terminate: () => {} };
+      const handle = createWorkerHandler((r: WorkerResponse) => setTimeout(() => w.onmessage?.({ data: r }), 0), (o) => {
+        const b = new LocalBackend(o);
+        b.add(new EqualTilesArchive(BASE, { index, readTile: async () => { reads++; return undefined; } }));
+        return b;
+      });
+      return w;
+    };
+    const wb = new WorkerBackend(counting, 3, {});
+    await wb.prefetch(BASE, 9, 454, 201);
+    const after = reads;
+    expect(after).toBeGreaterThan(0);
+    await wb.tile(BASE, 9, 454, 201);
+    expect(reads).toBe(after);
+  });
+});

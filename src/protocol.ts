@@ -17,6 +17,33 @@ export interface ProtocolOptions extends Omit<ArchiveOptions, "readTile" | "inde
   workers?: number;
   /** Makes one worker. The package entry point supplies a bundled one. */
   createWorker?: () => WorkerLike;
+  /**
+   * When no tile is being loaded, build the tiles a zoom-out will ask for: the ancestors of every
+   * tile drawn, down to `minZoom` (and never below the bundle's own minimum), each with its 8
+   * neighbours, nearest zoom first. EqualTiles keep coarse data in the coarse tiles only, so a
+   * zoom-out otherwise waits for large tiles. `parallel` tiles are built at once, starting `idleMs`
+   * after the last tile the map asked for (so a zoom-in right after a stop is not slowed). `false`
+   * turns it off. Default `{ minZoom: 4, parallel: 16, idleMs: 500 }`.
+   */
+  prefetch?: { minZoom?: number; parallel?: number; idleMs?: number } | false;
+}
+
+/**
+ * Tiles to prefetch for Mercator tile z/x/y: its ancestor at each zoom from z - 1 down to minZoom,
+ * with that ancestor's 8 neighbours (x wraps around the world, rows off the map are left out).
+ */
+export function prefetchTiles(z: number, x: number, y: number, minZoom: number): [number, number, number][] {
+  const out: [number, number, number][] = [];
+  for (let j = z - 1; j >= Math.max(0, minZoom); j--) {
+    const n = 2 ** j, ax = x >> (z - j), ay = y >> (z - j), seen = new Set<string>();
+    for (const [dx, dy] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+      const tx = (((ax + dx) % n) + n) % n, ty = ay + dy;
+      if (ty < 0 || ty >= n || seen.has(`${tx}/${ty}`)) continue;
+      seen.add(`${tx}/${ty}`);
+      out.push([j, tx, ty]);
+    }
+  }
+  return out;
 }
 
 const ZXY = /^(.*)\/(\d+)\/(\d+)\/(\d+)(?:\.[a-z]+)?$/;
@@ -33,10 +60,22 @@ export class Protocol {
   readonly backend: Backend;
   private local?: LocalBackend;
   private readonly archiveOptions: Omit<ArchiveOptions, "readTile" | "index">;
+  private readonly prefetchMinZoom: number | false;
+  /** Tile requests from the map not yet answered; prefetching waits until there are none. */
+  private active = 0;
+  private prefetching = 0;
+  private readonly prefetchParallel: number;
+  private readonly prefetchIdleMs: number;
+  private prefetchTimer?: ReturnType<typeof setTimeout>;
+  private readonly prefetchQueue: { base: string; z: number; x: number; y: number }[] = [];
+  private readonly prefetchSeen = new Set<string>();
 
   constructor(options: ProtocolOptions = {}) {
-    const { scheme, workers, createWorker, ...archive } = options;
+    const { scheme, workers, createWorker, prefetch, ...archive } = options;
     this.scheme = scheme ?? "equaltiles";
+    this.prefetchMinZoom = prefetch === false ? false : prefetch?.minZoom ?? 4;
+    this.prefetchParallel = prefetch === false ? 0 : Math.max(1, prefetch?.parallel ?? 16);
+    this.prefetchIdleMs = prefetch === false ? 0 : prefetch?.idleMs ?? 500;
     this.archiveOptions = archive;
     const n = workers ?? (createWorker && typeof Worker !== "undefined" ? 1 : 0);
     if (n > 0) {
@@ -65,11 +104,57 @@ export class Protocol {
     const rest = params.url.slice(prefix.length);
     const m = ZXY.exec(rest);
     if (m) {
-      const [, base, z, x, y] = m;
-      return { data: await this.backend.tile(trim(base), +z, +x, +y, abortController?.signal) };
+      const [, b, z, x, y] = m, base = trim(b);
+      this.active++;
+      clearTimeout(this.prefetchTimer);
+      try {
+        const data = await this.backend.tile(base, +z, +x, +y, abortController?.signal);
+        this.planPrefetch(base, +z, +x, +y);
+        return { data };
+      } finally {
+        this.active--;
+        if (this.active === 0 && this.prefetchQueue.length) {
+          clearTimeout(this.prefetchTimer);
+          this.prefetchTimer = setTimeout(() => this.pumpPrefetch(), this.prefetchIdleMs);
+        }
+      }
     }
     return { data: await this.tileJson(rest) };
   };
+
+  /** Queues the tiles a zoom-out from z/x/y will want, in front of older ones. */
+  private planPrefetch(base: string, z: number, x: number, y: number): void {
+    if (this.prefetchMinZoom === false) return;
+    this.prefetchSeen.add(`${base}|${z}/${x}/${y}`);
+    const fresh = prefetchTiles(z, x, y, this.prefetchMinZoom)
+      .filter(([tz, tx, ty]) => !this.prefetchSeen.has(`${base}|${tz}/${tx}/${ty}`))
+      .map(([tz, tx, ty]) => { this.prefetchSeen.add(`${base}|${tz}/${tx}/${ty}`); return { base, z: tz, x: tx, y: ty }; });
+    this.prefetchQueue.unshift(...fresh);
+    // Nearest zoom first across all queued tiles: a small zoom-out is the likeliest.
+    this.prefetchQueue.sort((a, b) => b.z - a.z);
+    if (this.prefetchQueue.length > 4096) this.prefetchQueue.length = 4096;
+    if (this.prefetchSeen.size > 100_000) this.prefetchSeen.clear();
+  }
+
+  /** Builds queued tiles, `parallel` at a time, only while the map is not waiting for any tile. */
+  private pumpPrefetch(): void {
+    while (this.prefetching < this.prefetchParallel && this.active === 0 && this.prefetchQueue.length) {
+      const t = this.prefetchQueue.shift()!;
+      this.prefetching++;
+      void (async () => {
+        try {
+          const idx = await this.backend.index(t.base);
+          if (t.z >= this.minZoomFor(t.base, idx)) await this.backend.prefetch(t.base, t.z, t.x, t.y);
+        } catch { /* a failed prefetch only means the tile is built when asked for */ }
+        this.prefetching--;
+        this.pumpPrefetch();
+      })();
+    }
+  }
+
+  private minZoomFor(base: string, idx: { minOrder: number }): number {
+    return minZoomOf(resolveOverview(this.optionsFor(base).overview, idx.minOrder), idx.minOrder + 1);
+  }
 
   /**
    * Register with `maplibregl.addProtocol("equaltiles-healpix", protocol.healpix)` for a map whose
@@ -107,7 +192,7 @@ export class Protocol {
     return {
       tilejson: "3.0.0",
       tiles: [`${this.scheme}://${base}/{z}/{x}/{y}`],
-      minzoom: minZoomOf(resolveOverview(this.optionsFor(base).overview, idx.minOrder), idx.minOrder + 1),
+      minzoom: this.minZoomFor(base, idx),
       maxzoom: idx.maxOrder + 3,
       attribution: idx.attribution,
       vector_layers: (idx.layers ?? []).map((id) => ({ id, fields: {} })),

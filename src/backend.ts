@@ -8,6 +8,8 @@ export interface Backend {
   healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer>;
   /** The bundle's index.json. */
   index(base: string): Promise<EqualTilesIndex>;
+  /** Builds Mercator tile z/x/y and keeps it, without sending it back (for a later request). */
+  prefetch(base: string, z: number, x: number, y: number): Promise<void>;
 }
 
 /** Runs everything in the calling thread. Used in Node, in tests, and inside each worker. */
@@ -35,6 +37,10 @@ export class LocalBackend implements Backend {
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   }
 
+  async prefetch(base: string, z: number, x: number, y: number): Promise<void> {
+    await this.archive(base).mercatorTile(z, x, y);
+  }
+
   index(base: string): Promise<EqualTilesIndex> {
     return this.archive(base).index();
   }
@@ -44,7 +50,7 @@ export class LocalBackend implements Backend {
 export type WorkerRequest =
   | { type: "init"; options: Omit<ArchiveOptions, "readTile" | "index"> }
   | { type: "tile" | "healpixTile"; id: number; base: string; z: number; x: number; y: number }
-  | { type: "index"; id: number; base: string }
+  | { type: "index" | "prefetch"; id: number; base: string; z?: number; x?: number; y?: number }
   | { type: "cancel"; id: number };
 
 export type WorkerResponse =
@@ -67,6 +73,9 @@ export function createWorkerHandler(
       if (msg.type === "tile" || msg.type === "healpixTile") {
         const data = await backend[msg.type](msg.base, msg.z, msg.x, msg.y, ac.signal);
         post({ id: msg.id, ok: true, data }, [data]);
+      } else if (msg.type === "prefetch") {
+        await backend.prefetch(msg.base, msg.z!, msg.x!, msg.y!);
+        post({ id: msg.id, ok: true, data: new ArrayBuffer(0) });
       } else {
         post({ id: msg.id, ok: true, data: await backend.index(msg.base) });
       }
@@ -136,6 +145,10 @@ export class WorkerBackend implements Backend {
 
   healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
     return this.send(this.workerFor(z, x, y), { type: "healpixTile", id: this.nextId++, base, z, x, y }, signal);
+  }
+
+  async prefetch(base: string, z: number, x: number, y: number): Promise<void> {
+    await this.send(this.workerFor(z, x, y), { type: "prefetch", id: this.nextId++, base, z, x, y });
   }
 
   index(base: string): Promise<EqualTilesIndex> {

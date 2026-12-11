@@ -1,0 +1,143 @@
+import { describe, expect, it } from "vitest";
+import { EqualTilesArchive, type EqualTilesIndex } from "../src/archive.ts";
+import type { Backend } from "../src/backend.ts";
+import { Protocol, prefetchTiles } from "../src/protocol.ts";
+
+const index: EqualTilesIndex = { minOrder: 4, maxOrder: 12, layers: ["places"], faces: Array.from({ length: 12 }, (_, f) => ({ face: f, file: `face${f}.pmtiles` })) };
+
+describe("EqualTilesArchive output cache", () => {
+  it("builds a Mercator tile once", async () => {
+    const reads: string[] = [];
+    const a = new EqualTilesArchive("https://example.test/b", { index, readTile: async (f, o, x, y) => { reads.push(`${f}/${o}/${x}/${y}`); return undefined; } });
+    const first = await a.mercatorTile(10, 909, 403);
+    const n = reads.length;
+    expect(n).toBeGreaterThan(0);
+    expect(await a.mercatorTile(10, 909, 403)).toBe(first); // the same bytes, not built again
+    expect(reads.length).toBe(n);
+  });
+  it("joins a build that is already running", async () => {
+    let calls = 0;
+    const a = new EqualTilesArchive("https://example.test/b", { index, readTile: async () => { calls++; await new Promise((r) => setTimeout(r, 10)); return undefined; } });
+    const [t1, t2] = await Promise.all([a.mercatorTile(10, 909, 403), a.mercatorTile(10, 909, 403)]);
+    expect(t2).toBe(t1);
+    const once = calls;
+    const b = new EqualTilesArchive("https://example.test/b", { index, readTile: async () => { calls++; return undefined; } });
+    calls = 0;
+    await b.mercatorTile(10, 909, 403);
+    expect(once).toBe(calls);
+  });
+});
+
+describe("prefetchTiles", () => {
+  it("lists ancestors nearest first, each with its neighbours, down to minZoom", () => {
+    const t = prefetchTiles(10, 909, 403, 7);
+    expect(t.slice(0, 9).every(([z]: number[]) => z === 9)).toBe(true);
+    expect(t[0]).toEqual([9, 454, 201]);
+    expect(t.map(([z]: number[]) => z)).toEqual([...Array(9).fill(9), ...Array(9).fill(8), ...Array(9).fill(7)]);
+    expect(t).toContainEqual([7, 112, 49]);
+  });
+  it("wraps x around the antimeridian and drops rows off the map", () => {
+    const t = prefetchTiles(2, 0, 0, 1);
+    expect(t[0]).toEqual([1, 0, 0]);
+    expect([...t].sort()).toEqual([[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1]]);
+  });
+});
+
+/** A backend that records calls and finishes each tile when told to. */
+function fakeBackend() {
+  const calls: { key: string; signal?: AbortSignal }[] = [];
+  const pending: (() => void)[] = [];
+  const backend: Backend = {
+    tile: (_base, z, x, y, signal) => { calls.push({ key: `${z}/${x}/${y}`, signal }); return new Promise((res) => pending.push(() => res(new ArrayBuffer(0)))); },
+    prefetch: (_base, z, x, y) => { calls.push({ key: `${z}/${x}/${y}` }); return new Promise((res) => pending.push(() => res())); },
+    healpixTile: async () => new ArrayBuffer(0),
+    index: async () => index,
+  };
+  return { backend, calls, pending };
+}
+
+/** Finishes pending calls until none come for a few turns. */
+async function drain(pending: (() => void)[]) {
+  for (let idle = 0; idle < 5; ) {
+    await new Promise((r) => setTimeout(r, 0));
+    if (pending.length) { pending.shift()!(); idle = 0; } else idle++;
+  }
+}
+
+describe("Protocol prefetch", () => {
+  it("prefetches the ancestors after the requested tiles are done", async () => {
+    const f = fakeBackend();
+    const p = new Protocol({ workers: 0, prefetch: { minZoom: 8, parallel: 1, idleMs: 0 } });
+    (p as unknown as { backend: Backend }).backend = f.backend;
+    const req = p.tile({ url: "equaltiles://https://example.test/b/10/909/403" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(f.calls.map((c) => c.key)).toEqual(["10/909/403"]);
+    f.pending.shift()!();
+    await req;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(f.calls.map((c) => c.key)).toEqual(["10/909/403", "9/454/201"]);
+    // A new request: prefetching waits until it is done.
+    const req2 = p.tile({ url: "equaltiles://https://example.test/b/10/910/403" });
+    f.pending.shift()!(); // 9/454/201 finishes
+    await new Promise((r) => setTimeout(r, 0));
+    expect(f.calls.map((c) => c.key)).toEqual(["10/909/403", "9/454/201", "10/910/403"]);
+    f.pending.shift()!();
+    await req2;
+    await drain(f.pending);
+    const keys = f.calls.map((c) => c.key);
+    // z9: the 3x3 around 454/201 and around 455/201 share 6 tiles, asked once: 12.
+    expect(keys.filter((k) => k.startsWith("9/")).length).toBe(12);
+    expect(keys.filter((k) => k.startsWith("8/")).length).toBe(9);
+    expect(keys.some((k) => k.startsWith("7/"))).toBe(false);
+  });
+  it("builds `parallel` tiles at once", async () => {
+    const f = fakeBackend();
+    const p = new Protocol({ workers: 0, prefetch: { minZoom: 8, parallel: 3, idleMs: 0 } });
+    (p as unknown as { backend: Backend }).backend = f.backend;
+    const req = p.tile({ url: "equaltiles://https://example.test/b/10/909/403" });
+    await new Promise((r) => setTimeout(r, 0));
+    f.pending.shift()!();
+    await req;
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(f.calls.length).toBe(1 + 3);
+  });
+
+  it("waits idleMs after the last request before it starts", async () => {
+    const f = fakeBackend();
+    const p = new Protocol({ workers: 0, prefetch: { minZoom: 8, idleMs: 40 } });
+    (p as unknown as { backend: Backend }).backend = f.backend;
+    const req = p.tile({ url: "equaltiles://https://example.test/b/10/909/403" });
+    await new Promise((r) => setTimeout(r, 0));
+    f.pending.shift()!();
+    await req;
+    await new Promise((r) => setTimeout(r, 15));
+    expect(f.calls.length).toBe(1);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(f.calls.length).toBeGreaterThan(1);
+  });
+
+  it("does nothing with prefetch: false", async () => {
+    const f = fakeBackend();
+    const p = new Protocol({ workers: 0, prefetch: false });
+    (p as unknown as { backend: Backend }).backend = f.backend;
+    const req = p.tile({ url: "equaltiles://https://example.test/b/10/909/403" });
+    await new Promise((r) => setTimeout(r, 0));
+    f.pending.shift()!();
+    await req;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(f.calls.length).toBe(1);
+  });
+  it("does not prefetch below the bundle's minimum zoom", async () => {
+    const f = fakeBackend();
+    f.backend.index = async () => ({ ...index, minOrder: 12, maxOrder: 12 }); // starts at z13
+    const p = new Protocol({ workers: 0, prefetch: { minZoom: 0, idleMs: 0 } });
+    (p as unknown as { backend: Backend }).backend = f.backend;
+    const req = p.tile({ url: "equaltiles://https://example.test/b/14/14552/6451" });
+    await new Promise((r) => setTimeout(r, 0));
+    f.pending.shift()!();
+    await req;
+    await drain(f.pending);
+    const zs = new Set(f.calls.slice(1).map((c) => +c.key.split("/")[0]));
+    expect([...zs]).toEqual([13]);
+  });
+});

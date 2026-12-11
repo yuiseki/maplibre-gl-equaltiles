@@ -10,13 +10,18 @@ import { chromium } from "playwright";
 const base = process.env.EXAMPLE_URL ?? "http://127.0.0.1:5180/";
 const runs = Number(process.argv[2] ?? 2);
 const ALL: Record<string, string> = {
+  // Mercator baselines on a self-hosted OpenMapTiles server (OSMFJ's public one was used once, sparingly).
+  "liberty": `${base}?style=${encodeURIComponent("https://tile.yuiseki.net/styles/osm-liberty/style.json")}`,
+  "bright": `${base}?style=${encodeURIComponent("https://tile.yuiseki.net/styles/osm-bright/style.json")}`,
   "osmfj-basic": `${base}?style=${encodeURIComponent("https://tile.openstreetmap.jp/styles/maptiler-basic-ja/style.json")}`,
   "osmfj-bright": `${base}?style=${encodeURIComponent("https://tile.openstreetmap.jp/styles/osm-bright-ja/style.json")}`,
   "equaltiles": `${base}?buildings=none`,
   "equaltiles+bld": `${base}?buildings=osm`,
   "equaltiles+bld+prewarm": `${base}?buildings=osm&prewarm=1`,
 };
-const cases = process.env.CASES ? process.env.CASES.split(",") : Object.keys(ALL);
+const cases = process.env.CASES ? process.env.CASES.split(",") : ["liberty", "bright", "equaltiles", "equaltiles+bld"];
+// PAUSE_MS: stay this long at the start zoom (tiles loaded) before each animation, as a person would.
+const pause = Number(process.env.PAUSE_MS ?? 0);
 const env = { ...process.env } as Record<string, string>;
 delete env.DISPLAY; delete env.WAYLAND_DISPLAY;
 const center = [139.7671, 35.6812];
@@ -44,10 +49,11 @@ for (const name of cases) {
     const firstLoad = Date.now() - t0;
     const legs: Leg[] = [];
     for (const [legName, from, to] of [["in 10->16", 10, 16], ["out 16->5", 16, 5]] as const) {
-      const r = await page.evaluate(async ({ from, to, center }) => {
+      const r = await page.evaluate(async ({ from, to, center, pause }) => {
         const map = (window as any).map;
         map.jumpTo({ center, zoom: from });
         await new Promise<void>((res) => { const f = () => (map.loaded() && map.areTilesLoaded() ? res() : setTimeout(f, 50)); f(); });
+        await new Promise((r) => setTimeout(r, pause));
         const times: number[] = [], missing: boolean[] = [];
         let on = true;
         const tick = (t: number) => { if (!on) return; times.push(t); missing.push(!map.areTilesLoaded()); requestAnimationFrame(tick); };
@@ -60,7 +66,7 @@ for (const name of cases) {
         const settle = performance.now() - end;
         const long = ((window as any).__long as [number, number][]).filter(([s]) => s >= start && s <= end);
         return { times, missing, settle, long };
-      }, { from, to, center });
+      }, { from, to, center, pause });
       const iv = r.times.slice(1).map((t, i) => t - r.times[i]);
       legs.push({
         name: legName, frames: r.times.length, p50: pct(iv, 0.5), p95: pct(iv, 0.95), max: Math.max(0, ...iv),
@@ -68,7 +74,7 @@ for (const name of cases) {
         settleMs: r.settle, longTasks: r.long.length, longMs: r.long.reduce((a, [, d]) => a + d, 0),
       });
     }
-    console.log(JSON.stringify({ case: name, run, throttle, firstLoadMs: firstLoad, requests: reqs, MB: +(bytes / 1e6).toFixed(1), legs: legs.map((l) => ({ ...l, p50: +l.p50.toFixed(1), p95: +l.p95.toFixed(1), max: +l.max.toFixed(0), missingShare: +l.missingShare.toFixed(2), settleMs: Math.round(l.settleMs), longMs: Math.round(l.longMs) })) }));
+    console.log(JSON.stringify({ case: name, run, throttle, pause, firstLoadMs: firstLoad, requests: reqs, MB: +(bytes / 1e6).toFixed(1), legs: legs.map((l) => ({ ...l, p50: +l.p50.toFixed(1), p95: +l.p95.toFixed(1), max: +l.max.toFixed(0), missingShare: +l.missingShare.toFixed(2), settleMs: Math.round(l.settleMs), longMs: Math.round(l.longMs) })) }));
     await browser.close();
   }
 }

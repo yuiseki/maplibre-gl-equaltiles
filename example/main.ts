@@ -22,14 +22,30 @@ const protocol = new Protocol({
   layerMaxOrder: { earth: 9 },
   overview: { layers: ["earth"] },
   workers,
+  // ?prefetch=0 turns prefetching off, ?prefetch=<n> builds n tiles at once (for the benchmark).
+  ...(params.has("prefetch") ? { prefetch: Number(params.get("prefetch")) === 0 ? (false as const) : { parallel: Number(params.get("prefetch")) } } : {}),
   ...(buildings ? { bundles: { [buildings]: { wholeFeatures: true } } } : {}),
 });
-addProtocol("equaltiles", protocol.tile);
+// ?trace=1 records every tile request (start, end, aborted, bytes) in window.__trace for the benchmark.
+if (params.get("trace") === "1") {
+  const trace: { url: string; t0: number; t1?: number; aborted?: boolean; bytes?: number }[] = ((window as unknown as { __trace: typeof trace }).__trace = []);
+  addProtocol("equaltiles", async (req, ac) => {
+    const e: (typeof trace)[number] = { url: req.url, t0: performance.now() };
+    trace.push(e);
+    ac.signal.addEventListener("abort", () => { e.aborted = true; e.t1 ??= performance.now(); });
+    try {
+      const r = await protocol.tile(req, ac);
+      e.t1 ??= performance.now();
+      e.bytes = (r.data as ArrayBuffer).byteLength;
+      return r;
+    } catch (err) { e.t1 ??= performance.now(); throw err; }
+  });
+} else addProtocol("equaltiles", protocol.tile);
 
 const map = new MaplibreMap({
   container: "map",
   // ?style=<url> shows another style instead (a Mercator baseline for the benchmark).
-  style: params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`),
+  style: params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0"),
   center: [139.767, 35.681],
   zoom: 10,
   hash: true,

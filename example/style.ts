@@ -5,7 +5,7 @@ import type { FillExtrusionLayerSpecification, StyleSpecification } from "maplib
  * with buildings from an EqualTiles building bundle (layer buildings, height and min_height in metres)
  * when `buildingsUrl` is given.
  */
-export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string): StyleSpecification {
+export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underlay = true): StyleSpecification {
   const road = (id: string, filter: unknown[], color: string, width: [number, number, number, number]) => ({
     id,
     type: "line" as const,
@@ -19,9 +19,14 @@ export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string): Style
     version: 8,
     projection: { type: "globe" },
     glyphs: "https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf",
-    sources: { equaltiles: { type: "vector", url: sourceUrl }, ...(buildingsUrl ? { buildings: { type: "vector" as const, url: buildingsUrl } } : {}) },
+    sources: {
+      equaltiles: { type: "vector", url: sourceUrl },
+      // Land from the coarse tiles only (maxzoom 6), always loaded and stretched under the detailed
+      // map, so a zoom-out never shows bare ocean while the detailed tiles are on their way.
+      ...(underlay ? { "earth-low": { type: "vector" as const, tiles: [`${sourceUrl}/{z}/{x}/{y}`], minzoom: 0, maxzoom: 6 } } : {}), ...(buildingsUrl ? { buildings: { type: "vector" as const, url: buildingsUrl } } : {}) },
     layers: [
       { id: "ocean", type: "background", paint: { "background-color": "#a9cbe0" } },
+      ...(underlay ? [{ id: "earth-low", type: "fill" as const, source: "earth-low", "source-layer": "earth", maxzoom: 11, paint: { "fill-color": "#f2efe6" } }] : []),
       { id: "earth", type: "fill", source: "equaltiles", "source-layer": "earth", paint: { "fill-color": "#f2efe6" } },
       { id: "landuse", type: "fill", source: "equaltiles", "source-layer": "landuse", paint: { "fill-color": ["match", ["get", "kind"], ["forest", "wood"], "#d6e6c8", ["park", "grass", "garden"], "#dcebcd", "#ebe7dc"], "fill-opacity": 0.8 } },
       { id: "water", type: "fill", source: "equaltiles", "source-layer": "water", filter: ["==", ["geometry-type"], "Polygon"], paint: { "fill-color": "#a9cbe0" } },

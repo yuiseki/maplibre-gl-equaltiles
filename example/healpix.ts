@@ -15,7 +15,7 @@ addProtocol("equaltiles-healpix", protocol.healpix);
 
 // Same layers as the Mercator example. "earth" stops at order 9 (grid zoom 12) in the OSM bundle,
 // so it gets its own source with maxzoom 12 and MapLibre overzooms it.
-const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`, buildings && `equaltiles-healpix://${buildings}`);
+const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`, buildings && `equaltiles-healpix://${buildings}`, false);
 style.projection = { type: "custom:healpix" } as never;
 style.sources.earth = { type: "vector", tiles: [`equaltiles-healpix://${bundle}/{z}/{x}/{y}`], minzoom: 0, maxzoom: 12 };
 for (const l of style.layers) if (l.id === "earth") (l as { source: string }).source = "earth";
