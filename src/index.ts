@@ -21,3 +21,5 @@ export { flipLayers } from "./native.js";
 export { DemArchive, demOrderFor, parseHpxd, predictChild, heightsOf, inflateRaw, terrariumOf } from "./dem.js";
 export type { DemOptions, HpxdTile } from "./dem.js";
 export { encodePng } from "./png.js";
+export { shiftStyleZoom } from "./shift-style-zoom.js";
+export type { StyleZoomShiftOptions } from "./shift-style-zoom.js";
