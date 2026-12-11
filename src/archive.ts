@@ -6,6 +6,8 @@ import { tileBounds } from "./mercator.js";
 import { encodeMvt, type MvtFeature } from "./mvt.js";
 import { projectTile, renderTile, type ProjectedTile, type SourceLayer } from "./projected.js";
 import { cellOf } from "./vendor/healpix.js";
+import { gridToTile } from "./healpix-crs.js";
+import { flipToMvt } from "./native.js";
 
 /** The catalog file of a bundle (SPEC.md section 7). */
 export interface EqualTilesIndex {
@@ -154,5 +156,14 @@ export class EqualTilesArchive {
     const target = { z, x, y, extent: this.opts.extent, buffer: this.opts.buffer };
     for (const list of projected) for (const pt of list) if (pt) renderTile(pt, target, layers);
     return encodeMvt([...layers].map(([name, features]) => ({ name, extent: this.opts.extent, features })));
+  }
+
+  /** Grid tile z/x/y of the HEALPix CRS (see healpix-crs.ts) as MVT bytes: the EqualTiles tile with y turned over. */
+  async healpixTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
+    const t = gridToTile(z, x, y);
+    if (!t) return new Uint8Array(0);
+    const raw = await this.readTile(t.face, t.order, t.ix, t.iy);
+    signal?.throwIfAborted();
+    return raw ? flipToMvt(decodeMlt(raw)) : new Uint8Array(0);
   }
 }

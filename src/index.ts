@@ -16,3 +16,5 @@ export { chooseOrder, coverBounds } from "./cover.js";
 export { tileBounds } from "./mercator.js";
 export { encodeMvt } from "./mvt.js";
 export { reprojectLayers } from "./reproject.js";
+export { healpixCrs, gridToTile, lonLatToPlane, planeToLonLat, FACE_OFFSET, FACE_METRES, GRID_ZOOM_OFFSET } from "./healpix-crs.js";
+export { flipLayers } from "./native.js";

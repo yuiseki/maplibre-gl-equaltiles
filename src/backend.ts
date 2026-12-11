@@ -4,6 +4,8 @@ import { EqualTilesArchive, type ArchiveOptions, type EqualTilesIndex } from "./
 export interface Backend {
   /** One Mercator vector tile (MVT bytes, possibly empty). */
   tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer>;
+  /** One grid tile of the HEALPix CRS (MVT bytes, possibly empty). */
+  healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer>;
   /** The bundle's index.json. */
   index(base: string): Promise<EqualTilesIndex>;
 }
@@ -28,6 +30,11 @@ export class LocalBackend implements Backend {
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   }
 
+  async healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+    const b = await this.archive(base).healpixTile(z, x, y, signal);
+    return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+  }
+
   index(base: string): Promise<EqualTilesIndex> {
     return this.archive(base).index();
   }
@@ -36,7 +43,7 @@ export class LocalBackend implements Backend {
 /** Messages between the page and a worker. */
 export type WorkerRequest =
   | { type: "init"; options: Omit<ArchiveOptions, "readTile" | "index"> }
-  | { type: "tile"; id: number; base: string; z: number; x: number; y: number }
+  | { type: "tile" | "healpixTile"; id: number; base: string; z: number; x: number; y: number }
   | { type: "index"; id: number; base: string }
   | { type: "cancel"; id: number };
 
@@ -57,8 +64,8 @@ export function createWorkerHandler(
     const ac = new AbortController();
     running.set(msg.id, ac);
     try {
-      if (msg.type === "tile") {
-        const data = await backend.tile(msg.base, msg.z, msg.x, msg.y, ac.signal);
+      if (msg.type === "tile" || msg.type === "healpixTile") {
+        const data = await backend[msg.type](msg.base, msg.z, msg.x, msg.y, ac.signal);
         post({ id: msg.id, ok: true, data }, [data]);
       } else {
         post({ id: msg.id, ok: true, data: await backend.index(msg.base) });
@@ -125,6 +132,10 @@ export class WorkerBackend implements Backend {
 
   tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
     return this.send(this.workerFor(z, x, y), { type: "tile", id: this.nextId++, base, z, x, y }, signal);
+  }
+
+  healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+    return this.send(this.workerFor(z, x, y), { type: "healpixTile", id: this.nextId++, base, z, x, y }, signal);
   }
 
   index(base: string): Promise<EqualTilesIndex> {

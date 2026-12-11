@@ -1,0 +1,30 @@
+// EqualTiles drawn in their own projection: the map's CRS is the HEALPix plane, tiles are used as they are.
+import { addProjection, addProtocol, Map as MaplibreMap, NavigationControl, setWorkerUrl, type StyleSpecification } from "maplibre-gl";
+import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
+import "maplibre-gl/dist/maplibre-gl.css";
+import { healpixCrs, Protocol } from "../src/index.ts";
+import { equalTilesStyle } from "./style.ts";
+
+setWorkerUrl(workerUrl);
+addProjection(healpixCrs("custom:healpix"));
+const protocol = new Protocol();
+addProtocol("equaltiles-healpix", protocol.healpix);
+
+const params = new URLSearchParams(location.search);
+const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";
+
+// Same layers as the Mercator example. "earth" stops at order 9 (grid zoom 12) in the OSM bundle,
+// so it gets its own source with maxzoom 12 and MapLibre overzooms it.
+const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`);
+style.projection = { type: "custom:healpix" } as never;
+style.sources.earth = { type: "vector", tiles: [`equaltiles-healpix://${bundle}/{z}/{x}/{y}`], minzoom: 7, maxzoom: 12 };
+for (const l of style.layers) if (l.id === "earth") (l as { source: string }).source = "earth";
+
+// Face coordinates run north-east (x) and north-west (y), so north is 45 degrees to the right of "up" in
+// the plane. A bearing of 45 turns the view so north is up.
+const map = new MaplibreMap({ container: "map", style, center: [139.767, 35.681], zoom: 10, bearing: 45, hash: true });
+map.addControl(new NavigationControl());
+const show = () => { document.getElementById("zoom")!.textContent = `z${map.getZoom().toFixed(1)}`; };
+map.on("zoomend", show);
+show();
+(window as unknown as { map: MaplibreMap }).map = map;

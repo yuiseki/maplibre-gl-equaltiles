@@ -1,6 +1,7 @@
 /** maplibregl.addProtocol handler: equaltiles://<bundle url>[/{z}/{x}/{y}] */
 import type { ArchiveOptions, EqualTilesArchive } from "./archive.js";
 import { LocalBackend, WorkerBackend, type Backend, type WorkerLike } from "./backend.js";
+import { GRID_ZOOM_OFFSET } from "./healpix-crs.js";
 
 export interface RequestParameters {
   url: string;
@@ -61,6 +62,34 @@ export class Protocol {
       return { data: await this.backend.tile(trim(base), +z, +x, +y, abortController?.signal) };
     }
     return { data: await this.tileJson(rest) };
+  };
+
+  /**
+   * Register with `maplibregl.addProtocol("equaltiles-healpix", protocol.healpix)` for a map whose
+   * projection is the HEALPix CRS (`addProjection(healpixCrs())`). Tiles are the EqualTiles tiles
+   * themselves, not reprojected.
+   */
+  healpix = async (params: RequestParameters, abortController?: AbortController): Promise<{ data: ArrayBuffer | Record<string, unknown> }> => {
+    const prefix = `${this.scheme}-healpix://`;
+    if (!params.url.startsWith(prefix)) throw new Error(`EqualTiles: not a ${prefix} URL: ${params.url}`);
+    const rest = params.url.slice(prefix.length);
+    const m = ZXY.exec(rest);
+    if (m) {
+      const [, base, z, x, y] = m;
+      return { data: await this.backend.healpixTile(trim(base), +z, +x, +y, abortController?.signal) };
+    }
+    const base = trim(rest);
+    const idx = await this.backend.index(base);
+    return {
+      data: {
+        tilejson: "3.0.0",
+        tiles: [`${prefix}${base}/{z}/{x}/{y}`],
+        minzoom: idx.minOrder + GRID_ZOOM_OFFSET,
+        maxzoom: idx.maxOrder + GRID_ZOOM_OFFSET,
+        attribution: idx.attribution,
+        vector_layers: (idx.layers ?? []).map((id) => ({ id, fields: {} })),
+      },
+    };
   };
 
   /** TileJSON for a bundle. Zoom range: the HEALPix orders mapped to Mercator zooms. */

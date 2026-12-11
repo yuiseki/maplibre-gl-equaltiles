@@ -51,6 +51,49 @@ The layers and properties are those of the bundle. For the OSM base bundle: `ear
 `water` (polygons and waterway lines), `roads` (`kind`, `kind_detail`, `name`, `ref`, ...), `places`.
 See [`example/style.ts`](example/style.ts) for a full style.
 
+## Or draw the HEALPix projection itself (maplibre-gl 6, experimental)
+
+maplibre-gl 6 can use a custom planar CRS with `addProjection`, and then draws tiles cut in that
+CRS without reprojecting them. In HEALPix face coordinates every base face is an axis-aligned
+square, and the 12 faces form a diagonal strip (E_j at (j, -j), N_j at (j+1, -j), S_j at (j, -j-1)).
+An 8 x 8 face square holds the strip, so every EqualTiles tile is a tile of one quad tree:
+face f, order k, (ix, iy) is grid tile z = k + 3. `healpixCrs()` registers that plane; the
+`healpix` handler serves the EqualTiles tiles as they are, only turning the y axis over (EqualTiles
+y points up, MVT y points down).
+
+```js
+import { addProjection, addProtocol, Map } from "maplibre-gl";
+import { healpixCrs, Protocol } from "maplibre-gl-equaltiles";
+
+addProjection(healpixCrs("custom:healpix"));
+const protocol = new Protocol();
+addProtocol("equaltiles-healpix", protocol.healpix);
+
+const bundle = "https://tiles.equaltiles.org/osm-world-base-mlt";
+new Map({
+  container: "map",
+  center: [139.767, 35.681], zoom: 10,
+  bearing: 45, // face axes run north-east and north-west: turn so north is up
+  style: {
+    version: 8,
+    projection: { type: "custom:healpix" },
+    sources: {
+      osm: { type: "vector", url: `equaltiles-healpix://${bundle}` },
+      // earth stops at order 9 = grid zoom 12; MapLibre overzooms it from there
+      earth: { type: "vector", tiles: [`equaltiles-healpix://${bundle}/{z}/{x}/{y}`], minzoom: 7, maxzoom: 12 },
+    },
+    layers: [/* as above, with source "earth" for the earth layer */],
+  },
+});
+```
+
+| | `equaltiles://` (reprojected) | `equaltiles-healpix://` (native) |
+|---|---|---|
+| Map projection | Web Mercator or globe | the HEALPix plane (equal-area, a strip of 12 squares with polar cuts) |
+| Work per tile | HEALPix -> lon/lat -> Mercator, clip, encode | turn y over, encode |
+| Other sources on the same map | any Mercator tiles | only sources cut in the same grid |
+| MapLibre | 5 and 6 | 6 (`addProjection` is experimental) |
+
 ## Options
 
 `new Protocol(options)`:

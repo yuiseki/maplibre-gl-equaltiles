@@ -1,0 +1,57 @@
+import { encodeTile } from "@maplibre/mlt";
+import { PbfReader } from "pbf";
+import { VectorTile } from "@mapbox/vector-tile";
+import { describe, expect, it } from "vitest";
+import { EqualTilesArchive, type EqualTilesIndex } from "../src/archive.ts";
+import { lonLatToPlane } from "../src/healpix-crs.ts";
+import { flipLayers } from "../src/native.ts";
+import { Protocol } from "../src/protocol.ts";
+import { cellOf, lonLatToNest, lonLatToXYF } from "../src/vendor/healpix.ts";
+
+const index: EqualTilesIndex = { minOrder: 4, maxOrder: 12, layers: ["places"], faces: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((f) => ({ face: f, file: `face${f}.pmtiles` })) };
+
+describe("flipLayers", () => {
+  it("turns y over and gives outer rings positive area in y-down coordinates", () => {
+    const [layer] = flipLayers([{ name: "w", extent: 4096, features: [
+      { type: 0, parts: [[{ x: 10, y: 100 }]], properties: {} },
+      { type: 2, parts: [[{ x: 0, y: 0 }, { x: 100, y: 0 }, { x: 100, y: 100 }, { x: 0, y: 100 }, { x: 0, y: 0 }]], properties: { kind: "lake" } },
+    ] }]);
+    expect(layer.features[0].geometry).toEqual([[[10, 3996]]]);
+    const ring = layer.features[1].geometry[0];
+    expect(ring).toHaveLength(4);
+    const area = ring.reduce((s, p, i) => { const q = ring[(i + 1) % ring.length]; return s + p[0] * q[1] - q[0] * p[1]; }, 0);
+    expect(area).toBeGreaterThan(0);
+  });
+});
+
+describe("Protocol.healpix", () => {
+  const lon = 139.767, lat = 35.681, order = 10;
+  const archive = () => new EqualTilesArchive("https://example.test/b", {
+    index,
+    readTile: async (face, o, ix, iy) => {
+      const c = cellOf(o, lonLatToNest(lon, lat, o));
+      if (c.face !== face || c.ix !== ix || c.iy !== iy) return undefined;
+      const f = lonLatToXYF(lon, lat), n = 2 ** o;
+      return encodeTile([{ name: "places", extent: 4096, features: [{ geometry: { type: "Point", coordinates: [Math.round((f.x * n - ix) * 4096), Math.round((f.y * n - iy) * 4096)] }, properties: { name: "Tokyo Station" } }] }]);
+    },
+  });
+
+  it("serves the EqualTiles tile at the grid tile that holds the point, where MapLibre would draw it", async () => {
+    const p = new Protocol({ workers: 0 });
+    p.add(archive());
+    const [u, v] = lonLatToPlane(lon, lat);
+    const n = 2 ** order, z = order + 3, x = Math.floor(u * n), y = Math.floor((1 - v) * n);
+    const { data } = await p.healpix({ url: `equaltiles-healpix://https://example.test/b/${z}/${x}/${y}` });
+    const f = new VectorTile(new PbfReader(new Uint8Array(data as ArrayBuffer))).layers.places.feature(0);
+    const [pt] = f.loadGeometry()[0];
+    // Expected position inside the grid tile, y down from the tile's top edge.
+    expect(pt.x).toBeCloseTo((u * n - x) * 4096, -0.5);
+    expect(pt.y).toBeCloseTo(((1 - v) * n - y) * 4096, -0.5);
+  });
+
+  it("TileJSON zooms are the orders plus 3", async () => {
+    const p = new Protocol({ workers: 0 });
+    p.add(archive());
+    expect((await p.healpix({ url: "equaltiles-healpix://https://example.test/b" })).data).toMatchObject({ minzoom: 7, maxzoom: 15, tiles: ["equaltiles-healpix://https://example.test/b/{z}/{x}/{y}"] });
+  });
+});

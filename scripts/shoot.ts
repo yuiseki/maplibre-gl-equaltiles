@@ -20,7 +20,11 @@ await page.addInitScript(() => {
   new PerformanceObserver((l) => { for (const e of l.getEntries()) (window as any).__long.push(e.duration); }).observe({ type: "longtask", buffered: true });
 });
 const errors: string[] = [];
-page.on("console", (m) => { if (m.type() === "error" || m.type() === "warning") errors.push(`${m.type()}: ${m.text()}`); });
+page.on("console", async (m) => {
+  if (m.type() !== "error" && m.type() !== "warning") return;
+  const details = await Promise.all(m.args().map((a) => a.evaluate((v: unknown) => (v instanceof Error ? `${v.name}: ${v.message}\n${v.stack}` : String(v))).catch(() => "?")));
+  errors.push(`${m.type()}: ${m.text()} ${details.join(" | ")} @ ${m.location().url}:${m.location().lineNumber}`);
+});
 page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
 for (const h of hashes.length ? hashes : ["10/35.681/139.767"]) {
   await page.goto(`${base}#${h}`);
