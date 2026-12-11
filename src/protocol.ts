@@ -267,6 +267,8 @@ export class Protocol {
     }
     const base = trim(rest);
     const idx = await this.backend.index(base);
+    // Terrarium PNG tiles, one EqualTiles tile each (width pixels: set the source's tileSize to it).
+    if (idx.kind === "raster-dem") return { data: { tilejson: "3.0.0", tiles: [`${prefix}${base}/{z}/{x}/{y}`], minzoom: 0, maxzoom: idx.maxOrder + GRID_ZOOM_OFFSET, attribution: idx.attribution, encoding: "terrarium" } };
     return {
       data: {
         tilejson: "3.0.0",

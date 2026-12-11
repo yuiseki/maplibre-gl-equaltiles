@@ -1,9 +1,9 @@
 // EqualTiles drawn in their own projection: the map's CRS is the HEALPix plane, tiles are used as they are.
-import { addProjection, addProtocol, Map as MaplibreMap, NavigationControl, setWorkerUrl, type StyleSpecification } from "maplibre-gl";
+import { addProjection, addProtocol, Map as MaplibreMap, NavigationControl, setWorkerUrl, TerrainControl, type StyleSpecification } from "maplibre-gl";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { healpixCrs, Protocol } from "../src/index.ts";
-import { buildingsBundle, equalTilesStyle, plusBundle } from "./style.ts";
+import { buildingsBundle, demBundle, equalTilesStyle, plusBundle } from "./style.ts";
 
 setWorkerUrl(workerUrl);
 addProjection(healpixCrs("custom:healpix"));
@@ -11,12 +11,15 @@ const params = new URLSearchParams(location.search);
 const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";
 const buildings = buildingsBundle(params);
 const plus = plusBundle(params);
+const dem = demBundle(params);
 const protocol = new Protocol({ overview: { layers: ["earth"] }, bundles: { ...(buildings ? { [buildings]: { wholeFeatures: true } } : {}), ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 } } } : {}) } });
 addProtocol("equaltiles-healpix", protocol.healpix);
 
 // Same layers as the Mercator example. "earth" stops at order 9 (grid zoom 12) in the OSM bundle,
 // so it gets its own source with maxzoom 12 and MapLibre overzooms it.
-const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`, buildings && `equaltiles-healpix://${buildings}`, false, plus && `equaltiles-healpix://${plus}`);
+const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`, buildings && `equaltiles-healpix://${buildings}`, false, plus && `equaltiles-healpix://${plus}`, dem && `equaltiles-healpix://${dem}`);
+// 3D terrain is on unless ?terrain=0 (the terrain button toggles it).
+if (dem && params.get("terrain") !== "0") style.terrain = { source: "dem-terrain", exaggeration: 1 };
 style.projection = { type: "custom:healpix" } as never;
 style.sources.earth = { type: "vector", tiles: [`equaltiles-healpix://${bundle}/{z}/{x}/{y}`], minzoom: 0, maxzoom: 12 };
 for (const l of style.layers) if (l.id === "earth") (l as { source: string }).source = "earth";
@@ -33,8 +36,9 @@ style.layers.splice(ocean, 1,
 
 // Face coordinates run north-east (x) and north-west (y), so north is 45 degrees to the right of "up" in
 // the plane. A bearing of 45 turns the view so north is up.
-const map = new MaplibreMap({ container: "map", style, center: [139.767, 35.681], zoom: 10, bearing: 45, hash: true });
-map.addControl(new NavigationControl());
+const map = new MaplibreMap({ container: "map", style, center: [139.767, 35.681], zoom: 10, bearing: 45, maxPitch: 85, hash: true });
+map.addControl(new NavigationControl({ visualizePitch: true, visualizeRoll: true, showZoom: true, showCompass: true }));
+if (dem) map.addControl(new TerrainControl({ source: "dem-terrain", exaggeration: 1 }));
 const show = () => { document.getElementById("zoom")!.textContent = `z${map.getZoom().toFixed(1)}`; };
 map.on("zoomend", show);
 show();

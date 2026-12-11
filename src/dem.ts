@@ -1,4 +1,5 @@
 import type { EqualTilesIndex, RawTileReader } from "./archive.js";
+import { gridToTile } from "./healpix-crs.js";
 import { encodePng } from "./png.js";
 import { locToXYF, type HpxXYF } from "./vendor/healpix.js";
 
@@ -242,6 +243,57 @@ export class DemArchive {
       signal.addEventListener("abort", abort, { once: true });
       p!.then(resolve, reject);
     });
+  }
+
+  /**
+   * Grid tile z/x/y of the HEALPix CRS (see healpix-crs.ts) as a Terrarium PNG of the bundle's tile
+   * width: the EqualTiles tile behind it, turned upside down (image rows run down, face rows up).
+   * Past the bundle's orders, the finest tile there is is stretched (bilinear, pixel centres).
+   * Outside the 12 faces: flat ground.
+   */
+  healpixTile(z: number, x: number, y: number): Promise<Uint8Array> {
+    const key = `healpix/${z}/${x}/${y}`;
+    const done = this.built.get(key);
+    if (done) { this.built.delete(key); this.built.set(key, done); return Promise.resolve(done); }
+    let p = this.building.get(key);
+    if (!p) {
+      p = this.buildHealpixTile(z, x, y).then((png) => {
+        this.built.set(key, png);
+        while (this.built.size > this.cacheOutput) this.built.delete(this.built.keys().next().value!);
+        return png;
+      }).finally(() => this.building.delete(key));
+      this.building.set(key, p);
+    }
+    return p;
+  }
+
+  private async buildHealpixTile(z: number, x: number, y: number): Promise<Uint8Array> {
+    const idx = await this.index;
+    const W = idx.width ?? 512;
+    const t = gridToTile(z, x, y);
+    const g = t ? await this.resolve(t.face, Math.min(t.order, idx.maxOrder), t.ix >> Math.max(0, t.order - idx.maxOrder), t.iy >> Math.max(0, t.order - idx.maxOrder)) : null;
+    const rgb = new Uint8Array(W * W * 3);
+    if (!t || !g) {
+      for (let i = 0; i < W * W; i++) terrariumOf(0, rgb, i * 3);
+      return encodePng(W, W, rgb);
+    }
+    const d = t.order - g.order, s = 2 ** d, gw = g.width, f = g.fill;
+    // Where this tile sits inside the stand-in tile, in units of this tile's width.
+    const ox = t.ix - ((t.ix >> d) << d), oy = t.iy - ((t.iy >> d) << d);
+    for (let r = 0; r < W; r++) {
+      let v = ((oy + 1 - (r + 0.5) / W) / s) * gw - 0.5;
+      v = v < 0 ? 0 : v > gw - 1 ? gw - 1 : v;
+      const v0 = Math.floor(v), v1 = Math.min(gw - 1, v0 + 1), fv = v - v0;
+      for (let c = 0; c < W; c++) {
+        let u = ((ox + (c + 0.5) / W) / s) * gw - 0.5;
+        u = u < 0 ? 0 : u > gw - 1 ? gw - 1 : u;
+        const u0 = Math.floor(u), u1 = Math.min(gw - 1, u0 + 1), fu = u - u0;
+        const h = fu === 0 && fv === 0 ? f[v0 * gw + u0]
+          : (f[v0 * gw + u0] * (1 - fu) + f[v0 * gw + u1] * fu) * (1 - fv) + (f[v1 * gw + u0] * (1 - fu) + f[v1 * gw + u1] * fu) * fv;
+        terrariumOf(h, rgb, (r * W + c) * 3);
+      }
+    }
+    return encodePng(W, W, rgb);
   }
 
   private async buildMercatorTile(z: number, x: number, y: number): Promise<Uint8Array> {

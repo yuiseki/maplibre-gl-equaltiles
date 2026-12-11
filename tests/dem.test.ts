@@ -182,6 +182,48 @@ describe("DemArchive", () => {
   });
 });
 
+describe("DemArchive in the HEALPix CRS", () => {
+  const W = 4;
+  const index = { minOrder: 0, maxOrder: 3, rootOrder: 2, width: W, kind: "raster-dem", faces: Array.from({ length: 12 }, (_, face) => ({ face, file: "", tiles: 1, bytes: 1 })) };
+  /** Root tiles: height = 10 * face-pixel row + column (rows counted with y up), so every pixel differs. */
+  const rootQ = Array.from({ length: W * W }, (_, i) => 10 * Math.floor(i / W) + (i % W));
+  const reader = (reads: string[] = []) => async (face: number, order: number, ix: number, iy: number) => {
+    reads.push(`${face}/${order}/${ix}/${iy}`);
+    if (order > 2) return undefined;
+    return new Uint8Array(deflateRawSync(hpxd({ width: W, tol: 0, q: order === 2 ? rootQ : new Array(W * W).fill(0) })));
+  };
+
+  it("draws the EqualTiles tile behind a grid tile pixel for pixel, turned upside down", async () => {
+    const dem = new DemArchive(reader(), Promise.resolve(index));
+    // Grid zoom 5 = Norder 2. Grid tile 5/0/3 is face 4 (E0), tile ix 0, iy 0 (see healpix-crs.ts).
+    const { w, h } = heightsFromPng(await dem.healpixTile(5, 0, 3));
+    expect(w).toBe(W);
+    // Image row 0 is the top of the tile: face row W - 1.
+    for (let r = 0; r < W; r++) for (let c = 0; c < W; c++) expect(h[r * W + c]).toBe(10 * (W - 1 - r) + c);
+  });
+
+  it("stretches the finest tile there is past the bundle's orders", async () => {
+    const reads: string[] = [];
+    const dem = new DemArchive(reader(reads), Promise.resolve(index));
+    // Grid zoom 7 = Norder 4 (> maxOrder 3, and Norder 3 is missing): the lower-left quarter of
+    // a quarter of root tile 5/0/3, read from Norder 2.
+    const { w, h } = heightsFromPng(await dem.healpixTile(7, 0, 15));
+    expect(w).toBe(W);
+    expect(reads.some((r) => r.split("/")[1] === "4")).toBe(false);
+    // 1/16 of the root tile's width per output tile: every value lies within the root's corner pixel (0, 0)
+    // and its neighbours, clamped at the edge: bilinear between 0, 1, 10 and 11.
+    for (const v of h) { expect(v).toBeGreaterThanOrEqual(0); expect(v).toBeLessThanOrEqual(11); }
+    expect(h[(W - 1) * W]).toBe(0); // bottom-left pixel sits on the root's corner pixel
+  });
+
+  it("answers flat ground outside the 12 faces", async () => {
+    const dem = new DemArchive(reader(), Promise.resolve(index));
+    // Grid tile 3/7/0 is the top-right corner of the plane, away from the face strip.
+    const { h } = heightsFromPng(await dem.healpixTile(3, 7, 0));
+    expect(h.every((v) => v === 0)).toBe(true);
+  });
+});
+
 describe("Protocol with an elevation bundle", () => {
   const W = 8;
   const demIndex = { minOrder: 0, maxOrder: 9, rootOrder: 2, width: W, kind: "raster-dem", attribution: "dem test", faces: Array.from({ length: 12 }, (_, face) => ({ face, file: "" })) };

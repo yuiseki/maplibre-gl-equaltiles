@@ -8,7 +8,7 @@ export interface Backend {
    * data has been downloaded, before it is built (elevation: when it is done).
    */
   tile(base: string, z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<ArrayBuffer>;
-  /** One grid tile of the HEALPix CRS (MVT bytes, possibly empty). */
+  /** One grid tile of the HEALPix CRS (MVT bytes, possibly empty; PNG for elevation). */
   healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer>;
   /** The bundle's index.json. */
   index(base: string): Promise<EqualTilesIndex>;
@@ -54,8 +54,8 @@ export class LocalBackend implements Backend {
   }
 
   async healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
-    if (await this.dem(base)) throw new Error("EqualTiles: elevation bundles are drawn in Web Mercator only");
-    const b = await this.archive(base).healpixTile(z, x, y, signal);
+    const dem = await this.dem(base);
+    const b = dem ? await dem.healpixTile(z, x, y) : await this.archive(base).healpixTile(z, x, y, signal);
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   }
 
@@ -205,8 +205,8 @@ export class WorkerBackend implements Backend {
     return this.send(await this.route(base, z, x, y), { type: "tile", id: this.nextId++, base, z, x, y }, signal, onFetched);
   }
 
-  healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
-    return this.send(this.workerFor(z, x, y, base), { type: "healpixTile", id: this.nextId++, base, z, x, y }, signal);
+  async healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+    return this.send(await this.route(base, z, x, y), { type: "healpixTile", id: this.nextId++, base, z, x, y }, signal);
   }
 
   async prefetch(base: string, z: number, x: number, y: number): Promise<void> {
