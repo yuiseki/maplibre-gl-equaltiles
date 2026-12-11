@@ -1,4 +1,4 @@
-import { addProtocol, GlobeControl, Map as MaplibreMap, NavigationControl, prewarm, setWorkerUrl } from "maplibre-gl";
+import { addProtocol, GlobeControl, Map as MaplibreMap, NavigationControl, prewarm, setWorkerCount, setWorkerUrl } from "maplibre-gl";
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { Protocol } from "../src/index.ts";
@@ -6,6 +6,9 @@ import { buildingsBundle, equalTilesStyle, plusBundle } from "./style.ts";
 
 // maplibre-gl v6 under a bundler needs the worker URL, or it silently draws only the background.
 setWorkerUrl(workerUrl);
+// ?mlworkers=<n> sets MapLibre's own worker count (1 by default outside Safari).
+const mlWorkers = new URLSearchParams(location.search).get("mlworkers");
+if (mlWorkers) setWorkerCount(Number(mlWorkers));
 // ?prewarm=1 starts MapLibre's own worker pool before the map is made (for the benchmark).
 if (new URLSearchParams(location.search).get("prewarm") === "1") prewarm();
 
@@ -48,10 +51,14 @@ if (params.get("trace") === "1") {
   });
 } else addProtocol("equaltiles", protocol.tile);
 
+// ?labels=0 hides place names (for measuring what labels cost).
+const style = params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0", plus && `equaltiles://${plus}`);
+if (params.get("labels") === "0" && typeof style !== "string") style.layers = style.layers.filter((l) => l.type !== "symbol");
+
 const map = new MaplibreMap({
   container: "map",
   // ?style=<url> shows another style instead (a Mercator baseline for the benchmark).
-  style: params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0", plus && `equaltiles://${plus}`),
+  style,
   center: [139.767, 35.681],
   zoom: 10,
   hash: true,

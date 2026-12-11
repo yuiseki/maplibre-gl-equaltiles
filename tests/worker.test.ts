@@ -81,6 +81,16 @@ describe("WorkerBackend", () => {
     for (let i = 0; i < 64; i++) used.add(wb.workerFor(14, i * 8, 6451));
     expect(used.size).toBe(4);
   });
+
+  it("sends the same tile of different bundles to different workers, each bundle's neighbours together", () => {
+    const wb = new WorkerBackend(() => fakeWorker(), 3, {});
+    const bundles = ["https://a.test/base", "https://a.test/plus", "https://a.test/buildings"];
+    expect(new Set(bundles.map((b) => wb.workerFor(10, 909, 403, b))).size).toBe(3);
+    for (const b of bundles) {
+      const w = wb.workerFor(10, 909, 403, b);
+      for (let dx = 0; dx < 8; dx++) expect(wb.workerFor(10, (909 & ~7) + dx, 403, b)).toBe(w);
+    }
+  });
 });
 
 describe("WorkerBackend prefetch", () => {

@@ -119,10 +119,18 @@ export class WorkerBackend implements Backend {
     });
   }
 
-  /** Worker for a tile: by its ancestor 3 zooms up, so a block of 8x8 tiles shares one worker. */
-  workerFor(z: number, x: number, y: number): number {
+  private readonly bundleIndex = new Map<string, number>();
+
+  /**
+   * Worker for a tile: by its ancestor 3 zooms up, so a block of 8x8 tiles shares one worker (and
+   * its caches), shifted by the bundle's index, so the same block of different bundles is built in
+   * different workers at once.
+   */
+  workerFor(z: number, x: number, y: number, base = ""): number {
+    let b = this.bundleIndex.get(base);
+    if (b === undefined) { b = this.bundleIndex.size; this.bundleIndex.set(base, b); }
     const s = Math.max(0, z - 3), h = ((x >> (z - s)) * 73856093) ^ ((y >> (z - s)) * 19349663) ^ (s * 83492791);
-    return Math.abs(h) % this.workers.length;
+    return (Math.abs(h) + b) % this.workers.length;
   }
 
   private send<T>(w: number, msg: WorkerRequest & { id: number }, signal?: AbortSignal): Promise<T> {
@@ -140,15 +148,15 @@ export class WorkerBackend implements Backend {
   }
 
   tile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
-    return this.send(this.workerFor(z, x, y), { type: "tile", id: this.nextId++, base, z, x, y }, signal);
+    return this.send(this.workerFor(z, x, y, base), { type: "tile", id: this.nextId++, base, z, x, y }, signal);
   }
 
   healpixTile(base: string, z: number, x: number, y: number, signal?: AbortSignal): Promise<ArrayBuffer> {
-    return this.send(this.workerFor(z, x, y), { type: "healpixTile", id: this.nextId++, base, z, x, y }, signal);
+    return this.send(this.workerFor(z, x, y, base), { type: "healpixTile", id: this.nextId++, base, z, x, y }, signal);
   }
 
   async prefetch(base: string, z: number, x: number, y: number): Promise<void> {
-    await this.send(this.workerFor(z, x, y), { type: "prefetch", id: this.nextId++, base, z, x, y });
+    await this.send(this.workerFor(z, x, y, base), { type: "prefetch", id: this.nextId++, base, z, x, y });
   }
 
   index(base: string): Promise<EqualTilesIndex> {
