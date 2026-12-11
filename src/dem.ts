@@ -41,19 +41,30 @@ export function parseHpxd(b: Uint8Array): HpxdTile {
   if (flags & 1) {
     valid = new Uint8Array(n);
     count = 0;
-    for (let i = 0; i < n; i++) if ((b[p + (i >> 3)] >> (i & 7)) & 1) { valid[i] = 1; count++; }
+    for (let j = 0; j < n >> 3; j++) {
+      const m = b[p + j];
+      if (m === 0) continue;
+      for (let bit = 0; bit < 8; bit++) if ((m >> bit) & 1) { valid[(j << 3) | bit] = 1; count++; }
+    }
     p += n >> 3;
   }
-  const q = new Int32Array(count);
+  const q = new Int32Array(count), len = b.length;
   for (let k = 0; k < count; k++) {
-    let v = 0, shift = 0, byte: number;
-    do {
-      if (p >= b.length) throw new Error("hpxd: truncated");
-      byte = b[p++];
-      v += (byte & 0x7f) * 2 ** shift;
-      shift += 7;
-    } while (byte & 0x80);
-    q[k] = v % 2 === 1 ? -(v + 1) / 2 : v / 2;
+    if (p >= len) throw new Error("hpxd: truncated");
+    let byte = b[p++];
+    let v: number;
+    if (byte < 0x80) v = byte; // most differences fit in one byte
+    else {
+      v = byte & 0x7f;
+      let shift = 7;
+      do {
+        if (p >= len) throw new Error("hpxd: truncated");
+        byte = b[p++];
+        v += (byte & 0x7f) * 2 ** shift;
+        shift += 7;
+      } while (byte & 0x80);
+    }
+    q[k] = v < 0x80000000 ? (v >>> 1) ^ -(v & 1) : v % 2 === 1 ? -(v + 1) / 2 : v / 2;
   }
   if (p !== b.length) throw new Error(`hpxd: ${b.length - p} bytes left over`);
   return { version, tol, width, div, valid, q };
@@ -67,14 +78,19 @@ export function parseHpxd(b: Uint8Array): HpxdTile {
 export function predictChild(parent: Float32Array, W: number, child: number, step = 1, valid: Uint8Array | null = null): Float32Array {
   const out = new Float32Array(W * W);
   const ox = (child & 1) * (W / 2), oy = (child >> 1) * (W / 2);
+  // Columns are the same in every row: work them out once.
+  const C0 = new Int32Array(W), C1 = new Int32Array(W), FX = new Float64Array(W);
+  for (let c = 0; c < W; c++) {
+    let u = ox + c / 2 - 0.25;
+    if (u < 0) u = 0; else if (u > W - 1) u = W - 1;
+    C0[c] = Math.floor(u); C1[c] = Math.min(W - 1, C0[c] + 1); FX[c] = u - C0[c];
+  }
   for (let r = 0; r < W; r++) {
     let v = oy + r / 2 - 0.25;
     if (v < 0) v = 0; else if (v > W - 1) v = W - 1;
     const r0 = Math.floor(v), r1 = Math.min(W - 1, r0 + 1), fy = v - r0;
     for (let c = 0; c < W; c++) {
-      let u = ox + c / 2 - 0.25;
-      if (u < 0) u = 0; else if (u > W - 1) u = W - 1;
-      const c0 = Math.floor(u), c1 = Math.min(W - 1, c0 + 1), fx = u - c0;
+      const c0 = C0[c], c1 = C1[c], fx = FX[c];
       const i00 = r0 * W + c0, i01 = r0 * W + c1, i10 = r1 * W + c0, i11 = r1 * W + c1;
       if (valid && !(valid[i00] && valid[i01] && valid[i10] && valid[i11])) { out[r * W + c] = 0; continue; }
       const h = (parent[i00] * (1 - fx) + parent[i01] * fx) * (1 - fy) + (parent[i10] * (1 - fx) + parent[i11] * fx) * fy;
@@ -238,8 +254,11 @@ export class DemArchive {
     const faces = new Uint8Array(S * S), gxs = new Float64Array(S * S), gys = new Float64Array(S * S);
     const need = new Map<number, [number, number, number]>();
     const xyf: HpxXYF = { face: 0, x: 0, y: 0 };
+    let lastAdded = -1;
     const add = (face: number, cx: number, cy: number) => {
       const tx = Math.floor(cx / W), ty = Math.floor(cy / W), key = tileKey(face, tx, ty);
+      if (key === lastAdded) return;
+      lastAdded = key;
       if (!need.has(key)) need.set(key, [face, tx, ty]);
     };
     for (let r = 0; r < S; r++) {
@@ -275,10 +294,25 @@ export class DemArchive {
       return (f[v0 * gw + u0] * (1 - fu) + f[v0 * gw + u1] * fu) * (1 - fv) + (f[v1 * gw + u0] * (1 - fu) + f[v1 * gw + u1] * fu) * fv;
     };
     const rgb = new Uint8Array(S * S * 3);
+    let lastKey = -1, lastGrid: Grid | null | undefined;
     for (let i = 0; i < S * S; i++) {
       const face = faces[i], gx = gxs[i], gy = gys[i];
       const c0 = Math.floor(gx), r0 = Math.floor(gy), fx = gx - c0, fy = gy - r0;
-      const h = (value(face, c0, r0) * (1 - fx) + value(face, c0 + 1, r0) * fx) * (1 - fy)
+      let h: number;
+      const tx = Math.floor(c0 / W), ty = Math.floor(r0 / W), lc = c0 - tx * W, lr = r0 - ty * W;
+      if (c0 >= 0 && r0 >= 0 && lc < W - 1 && lr < W - 1) {
+        // All four neighbours in one tile: read it directly (same sums as value()).
+        const key = tileKey(face, tx, ty);
+        if (key !== lastKey) { lastKey = key; lastGrid = grids.get(key); }
+        const g = lastGrid;
+        if (g && g.order === k) {
+          const f = g.fill, j = lr * W + lc;
+          h = (f[j] * (1 - fx) + f[j + 1] * fx) * (1 - fy) + (f[j + W] * (1 - fx) + f[j + W + 1] * fx) * fy;
+          terrariumOf(h, rgb, i * 3);
+          continue;
+        }
+      }
+      h = (value(face, c0, r0) * (1 - fx) + value(face, c0 + 1, r0) * fx) * (1 - fy)
         + (value(face, c0, r0 + 1) * (1 - fx) + value(face, c0 + 1, r0 + 1) * fx) * fy;
       terrariumOf(h, rgb, i * 3);
     }
