@@ -336,24 +336,28 @@ export class EqualTilesArchive {
   }
 
   /**
-   * Mercator tile z/x/y as MVT bytes (an empty array means nothing to draw). Finished tiles are kept,
-   * and a request for a tile already being built waits for that build. A build stops when all its
-   * callers have aborted; a caller without a signal (a prefetch) keeps it going.
+   * Mercator tile z/x/y as MVT bytes (an empty array means nothing to draw). `onFetched` is called
+   * once its source tiles have been read (before they are decoded and drawn), so a caller can let
+   * other downloads start. See `shared` for the cache.
    */
+  mercatorTile(z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<Uint8Array> {
+    return this.shared(`${z}/${x}/${y}`, (s, f) => this.buildMercatorTile(z, x, y, s, f), signal, onFetched);
+  }
+
   /**
-   * Mercator tile z/x/y as MVT. `onFetched` is called once its source tiles have been read (before
-   * they are decoded and drawn), so a caller can let other downloads start.
+   * One output tile, built once: finished tiles are kept, and a request for a tile already being
+   * built waits for that build. A build stops when all its callers have aborted; a caller without a
+   * signal (a prefetch) keeps it going.
    */
-  async mercatorTile(z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<Uint8Array> {
-    const key = `${z}/${x}/${y}`;
+  private shared(key: string, build: (signal: AbortSignal, fetched: () => void) => Promise<Uint8Array>, signal?: AbortSignal, onFetched?: () => void): Promise<Uint8Array> {
     const hit = this.built.get(key);
-    if (hit) { this.built.delete(key); this.built.set(key, hit); onFetched?.(); return hit; }
+    if (hit) { this.built.delete(key); this.built.set(key, hit); onFetched?.(); return Promise.resolve(hit); }
     let job = this.building.get(key);
     if (!job) {
       const ac = new AbortController();
       let markFetched!: () => void;
       const fetched = new Promise<void>((r) => { markFetched = r; });
-      const promise = this.buildMercatorTile(z, x, y, ac.signal, markFetched).then((bytes) => { this.keep(key, bytes); return bytes; });
+      const promise = build(ac.signal, markFetched).then((bytes) => { this.keep(key, bytes); return bytes; });
       promise.then(markFetched, markFetched);
       job = { promise, fetched, ac, waiters: 0, pinned: false };
       this.building.set(key, job);
@@ -363,7 +367,7 @@ export class EqualTilesArchive {
     const j = job;
     if (onFetched) void j.fetched.then(onFetched);
     if (!signal) { j.pinned = true; return j.promise; }
-    signal.throwIfAborted();
+    if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
     j.waiters++;
     return new Promise<Uint8Array>((resolve, reject) => {
       const onAbort = () => {
@@ -464,8 +468,15 @@ export class EqualTilesArchive {
     return p;
   }
 
-  /** Grid tile z/x/y of the HEALPix CRS (see healpix-crs.ts) as MVT bytes: the EqualTiles tile with y turned over. */
-  async healpixTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
+  /**
+   * Grid tile z/x/y of the HEALPix CRS (see healpix-crs.ts) as MVT bytes: the EqualTiles tile with y
+   * turned over. Kept and shared like Mercator tiles (`shared`).
+   */
+  healpixTile(z: number, x: number, y: number, signal?: AbortSignal, onFetched?: () => void): Promise<Uint8Array> {
+    return this.shared(`healpix/${z}/${x}/${y}`, (s) => this.buildHealpixTile(z, x, y, s), signal, onFetched);
+  }
+
+  private async buildHealpixTile(z: number, x: number, y: number, signal?: AbortSignal): Promise<Uint8Array> {
     const idx = await this.index();
     const finest = idx.minOrder + GRID_ZOOM_OFFSET;
     if (z >= finest) {

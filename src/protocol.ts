@@ -1,7 +1,7 @@
 /** maplibregl.addProtocol handler: equaltiles://<bundle url>[/{z}/{x}/{y}] */
 import { resolveOverview, type ArchiveOptions, type EqualTilesArchive } from "./archive.js";
 import { LocalBackend, WorkerBackend, type Backend, type WorkerLike } from "./backend.js";
-import { GRID_ZOOM_OFFSET } from "./healpix-crs.js";
+import { GRID_ZOOM_OFFSET, planeToLonLat } from "./healpix-crs.js";
 
 export interface RequestParameters {
   url: string;
@@ -82,12 +82,12 @@ export class Protocol {
   private readonly prefetchParallel: number;
   private readonly prefetchIdleMs: number;
   private prefetchTimer?: ReturnType<typeof setTimeout>;
-  private readonly prefetchQueue: { base: string; z: number; x: number; y: number }[] = [];
+  private readonly prefetchQueue: { base: string; z: number; x: number; y: number; healpix: boolean }[] = [];
   private readonly prefetchSeen = new Set<string>();
   /** Tiles started and not yet answered, by bundle priority. */
   private readonly running = new Map<number, number>();
   /** Tiles waiting for bundles before them, or for a free place. */
-  private readonly queued: { priority: number; z: number; x: number; y: number; seq: number; start: () => void }[] = [];
+  private readonly queued: { priority: number; z: number; x: number; y: number; healpix: boolean; seq: number; start: () => void }[] = [];
   private seq = 0;
   private readonly center?: ProtocolOptions["center"];
   private readonly parallelTiles: number;
@@ -123,50 +123,61 @@ export class Protocol {
     this.local.add(archive);
   }
 
-  tile = async (params: RequestParameters, abortController?: AbortController): Promise<{ data: ArrayBuffer | Record<string, unknown> }> => {
-    const prefix = `${this.scheme}://`;
+  tile = (params: RequestParameters, abortController?: AbortController): Promise<{ data: ArrayBuffer | Record<string, unknown> }> =>
+    this.serve(false, params, abortController);
+
+  /**
+   * Register with `maplibregl.addProtocol("equaltiles-healpix", protocol.healpix)` for a map whose
+   * projection is the HEALPix CRS (`addProjection(healpixCrs())`). Tiles are the EqualTiles tiles
+   * themselves, not reprojected. They wait their turn and are prefetched as Mercator tiles are.
+   */
+  healpix = (params: RequestParameters, abortController?: AbortController): Promise<{ data: ArrayBuffer | Record<string, unknown> }> =>
+    this.serve(true, params, abortController);
+
+  private async serve(healpix: boolean, params: RequestParameters, abortController?: AbortController): Promise<{ data: ArrayBuffer | Record<string, unknown> }> {
+    const prefix = `${this.scheme}${healpix ? "-healpix" : ""}://`;
     if (!params.url.startsWith(prefix)) throw new Error(`EqualTiles: not a ${prefix} URL: ${params.url}`);
     const rest = params.url.slice(prefix.length);
     const m = ZXY.exec(rest);
-    if (m) {
-      const [, b, z, x, y] = m, base = trim(b);
-      this.active++;
-      clearTimeout(this.prefetchTimer);
-      const priority = this.optionsFor(base).priority ?? 0;
-      let holding = false;
-      // A tile holds back later bundles until its data is downloaded (not until it is built).
-      const release = () => {
-        if (!holding) return;
-        holding = false;
-        this.running.set(priority, (this.running.get(priority) ?? 1) - 1);
-        this.scheduleWake();
-      };
-      try {
-        await this.turnFor(priority, +z, +x, +y, abortController?.signal);
-        holding = true;
-        const data = await this.backend.tile(base, +z, +x, +y, abortController?.signal, release);
-        this.planPrefetch(base, +z, +x, +y);
-        return { data };
-      } finally {
-        release();
-        this.active--;
-        if (this.active === 0 && this.prefetchQueue.length) {
-          clearTimeout(this.prefetchTimer);
-          this.prefetchTimer = setTimeout(() => this.pumpPrefetch(), this.prefetchIdleMs);
-        }
+    if (!m) return { data: healpix ? await this.healpixTileJson(rest) : await this.tileJson(rest) };
+    const [, b, z, x, y] = m, base = trim(b);
+    this.active++;
+    clearTimeout(this.prefetchTimer);
+    const priority = this.optionsFor(base).priority ?? 0;
+    let holding = false;
+    // A tile holds back later bundles until its data is downloaded (not until it is built).
+    const release = () => {
+      if (!holding) return;
+      holding = false;
+      this.running.set(priority, (this.running.get(priority) ?? 1) - 1);
+      this.scheduleWake();
+    };
+    try {
+      await this.turnFor(priority, +z, +x, +y, healpix, abortController?.signal);
+      holding = true;
+      const data = healpix
+        ? await this.backend.healpixTile(base, +z, +x, +y, abortController?.signal, release)
+        : await this.backend.tile(base, +z, +x, +y, abortController?.signal, release);
+      this.planPrefetch(base, +z, +x, +y, healpix);
+      return { data };
+    } finally {
+      release();
+      this.active--;
+      if (this.active === 0 && this.prefetchQueue.length) {
+        clearTimeout(this.prefetchTimer);
+        this.prefetchTimer = setTimeout(() => this.pumpPrefetch(), this.prefetchIdleMs);
       }
     }
-    return { data: await this.tileJson(rest) };
-  };
+  }
 
   /**
    * Waits until tiles of bundles with a smaller priority have their data, then counts this one as running.
    * Requests of one turn of the event loop are gathered first, so they start in priority order.
    */
-  private turnFor(priority: number, z: number, x: number, y: number, signal?: AbortSignal): Promise<void> {
+  private turnFor(priority: number, z: number, x: number, y: number, healpix: boolean, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
       const entry = {
-        priority, z, x, y, seq: this.seq++,
+        priority, z, x, y, healpix, seq: this.seq++,
         start: () => {
           signal?.removeEventListener("abort", onAbort);
           this.running.set(priority, (this.running.get(priority) ?? 0) + 1);
@@ -201,7 +212,7 @@ export class Protocol {
     const c = this.center?.();
     const [lng, lat] = !c ? [0, 0] : Array.isArray(c) ? c : [c.lng, c.lat];
     const rank = new Map<object, number>();
-    for (const e of this.queued) rank.set(e, c ? groundDistance(e.z, e.x, e.y, lng, lat) : e.seq);
+    for (const e of this.queued) rank.set(e, c ? (e.healpix ? gridGroundDistance : groundDistance)(e.z, e.x, e.y, lng, lat) : e.seq);
     this.queued.sort((a, b) => a.priority - b.priority || rank.get(a)! - rank.get(b)! || a.seq - b.seq);
     const skipped: typeof this.queued = [];
     while (this.queued.length) {
@@ -216,12 +227,13 @@ export class Protocol {
   }
 
   /** Queues the tiles a zoom-out from z/x/y will want, in front of older ones. */
-  private planPrefetch(base: string, z: number, x: number, y: number): void {
+  private planPrefetch(base: string, z: number, x: number, y: number, healpix: boolean): void {
     if (this.prefetchMinZoom === false) return;
-    this.prefetchSeen.add(`${base}|${z}/${x}/${y}`);
+    const tag = `${healpix ? "h" : "m"}|${base}|`;
+    this.prefetchSeen.add(`${tag}${z}/${x}/${y}`);
     const fresh = prefetchTiles(z, x, y, this.prefetchMinZoom)
-      .filter(([tz, tx, ty]) => !this.prefetchSeen.has(`${base}|${tz}/${tx}/${ty}`))
-      .map(([tz, tx, ty]) => { this.prefetchSeen.add(`${base}|${tz}/${tx}/${ty}`); return { base, z: tz, x: tx, y: ty }; });
+      .filter(([tz, tx, ty]) => !this.prefetchSeen.has(`${tag}${tz}/${tx}/${ty}`))
+      .map(([tz, tx, ty]) => { this.prefetchSeen.add(`${tag}${tz}/${tx}/${ty}`); return { base, z: tz, x: tx, y: ty, healpix }; });
     this.prefetchQueue.unshift(...fresh);
     // Nearest zoom first across all queued tiles: a small zoom-out is the likeliest.
     this.prefetchQueue.sort((a, b) => b.z - a.z);
@@ -237,7 +249,8 @@ export class Protocol {
       void (async () => {
         try {
           const idx = await this.backend.index(t.base);
-          if (idx.kind === "raster-dem" || t.z >= this.minZoomFor(t.base, idx)) await this.backend.prefetch(t.base, t.z, t.x, t.y);
+          const min = t.healpix ? this.healpixMinZoomFor(t.base, idx) : this.minZoomFor(t.base, idx);
+          if (idx.kind === "raster-dem" || t.z >= min) await this.backend.prefetch(t.base, t.z, t.x, t.y, t.healpix);
         } catch { /* a failed prefetch only means the tile is built when asked for */ }
         this.prefetching--;
         this.pumpPrefetch();
@@ -251,36 +264,28 @@ export class Protocol {
     return o.minZoom === undefined ? own : Math.min(own, o.minZoom);
   }
 
-  /**
-   * Register with `maplibregl.addProtocol("equaltiles-healpix", protocol.healpix)` for a map whose
-   * projection is the HEALPix CRS (`addProjection(healpixCrs())`). Tiles are the EqualTiles tiles
-   * themselves, not reprojected.
-   */
-  healpix = async (params: RequestParameters, abortController?: AbortController): Promise<{ data: ArrayBuffer | Record<string, unknown> }> => {
+  /** First grid zoom of a bundle in the HEALPix CRS: z0 with an overview, else its own first order. */
+  private healpixMinZoomFor(base: string, idx: { minOrder: number }): number {
+    return minZoomOf(resolveOverview(this.optionsFor(base).overview, idx.minOrder), idx.minOrder + GRID_ZOOM_OFFSET);
+  }
+
+  /** TileJSON for a bundle in the HEALPix CRS. Zoom range: the HEALPix orders as grid zooms. */
+  async healpixTileJson(rest: string): Promise<Record<string, unknown>> {
     const prefix = `${this.scheme}-healpix://`;
-    if (!params.url.startsWith(prefix)) throw new Error(`EqualTiles: not a ${prefix} URL: ${params.url}`);
-    const rest = params.url.slice(prefix.length);
-    const m = ZXY.exec(rest);
-    if (m) {
-      const [, base, z, x, y] = m;
-      return { data: await this.backend.healpixTile(trim(base), +z, +x, +y, abortController?.signal) };
-    }
     const base = trim(rest);
     const idx = await this.backend.index(base);
     // Terrarium PNG tiles, one EqualTiles tile each (width pixels: set the source's tileSize to it).
-    if (idx.kind === "raster-dem") return { data: { tilejson: "3.0.0", tiles: [`${prefix}${base}/{z}/{x}/{y}`], minzoom: 0, maxzoom: idx.maxOrder + GRID_ZOOM_OFFSET, attribution: idx.attribution, encoding: "terrarium" } };
+    if (idx.kind === "raster-dem") return { tilejson: "3.0.0", tiles: [`${prefix}${base}/{z}/{x}/{y}`], minzoom: 0, maxzoom: idx.maxOrder + GRID_ZOOM_OFFSET, attribution: idx.attribution, encoding: "terrarium" };
     return {
-      data: {
-        tilejson: "3.0.0",
-        tiles: [`${prefix}${base}/{z}/{x}/{y}`],
-        // With overviews the grid goes down to its z0 tile (8 x 8 faces).
-        minzoom: minZoomOf(resolveOverview(this.optionsFor(base).overview, idx.minOrder), idx.minOrder + GRID_ZOOM_OFFSET),
-        maxzoom: idx.maxOrder + GRID_ZOOM_OFFSET,
-        attribution: idx.attribution,
-        vector_layers: (idx.layers ?? []).map((id) => ({ id, fields: {} })),
-      },
+      tilejson: "3.0.0",
+      tiles: [`${prefix}${base}/{z}/{x}/{y}`],
+      // With overviews the grid goes down to its z0 tile (8 x 8 faces).
+      minzoom: this.healpixMinZoomFor(base, idx),
+      maxzoom: idx.maxOrder + GRID_ZOOM_OFFSET,
+      attribution: idx.attribution,
+      vector_layers: (idx.layers ?? []).map((id) => ({ id, fields: {} })),
     };
-  };
+  }
 
   /** TileJSON for a bundle. Zoom range: the HEALPix orders mapped to Mercator zooms. */
   async tileJson(baseUrl: string): Promise<Record<string, unknown>> {
@@ -314,4 +319,15 @@ function groundDistance(z: number, x: number, y: number, lng: number, lat: numbe
   let dLng = Math.abs(tLng - lng) % 360;
   if (dLng > 180) dLng = 360 - dLng;
   return Math.hypot(dLng * Math.cos((((tLat + lat) / 2) * Math.PI) / 180), tLat - lat);
+}
+
+/** Distance on the ground from (lng, lat) to the middle of grid tile z/x/y of the HEALPix CRS; Infinity off the faces. */
+function gridGroundDistance(z: number, x: number, y: number, lng: number, lat: number): number {
+  // Grid tile 0/0/0 is 2^GRID_ZOOM_OFFSET faces wide, its top-left corner at plane (0, 1).
+  const w = 2 ** GRID_ZOOM_OFFSET / 2 ** z;
+  const ll = planeToLonLat((x + 0.5) * w, 1 - (y + 0.5) * w);
+  if (!ll) return Infinity;
+  let dLng = Math.abs(ll[0] - lng) % 360;
+  if (dLng > 180) dLng = 360 - dLng;
+  return Math.hypot(dLng * Math.cos((((ll[1] + lat) / 2) * Math.PI) / 180), ll[1] - lat);
 }

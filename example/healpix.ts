@@ -12,7 +12,22 @@ const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-b
 const buildings = buildingsBundle(params);
 const plus = plusBundle(params);
 const dem = demBundle(params);
-const protocol = new Protocol({ overview: { layers: ["earth"] }, bundles: { ...(buildings ? { [buildings]: { wholeFeatures: true } } : {}), ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 } } } : {}) } });
+// As in the Mercator example: bundles load in turn (base map, green areas and names, buildings,
+// elevation; ?order=0 loads them all at once), tiles nearest the screen centre first, ?parallel= at
+// a time per bundle (default 8), tiles built in a worker (?workers=0: on the main thread).
+const order = params.get("order") !== "0";
+let mapForCenter: MaplibreMap | undefined;
+const protocol = new Protocol({
+  center: () => (mapForCenter ? mapForCenter.getCenter().toArray() as [number, number] : [0, 0]),
+  ...(params.has("parallel") ? { parallelTiles: Number(params.get("parallel")) } : {}),
+  ...(params.has("workers") ? { workers: Number(params.get("workers")) } : {}),
+  overview: { layers: ["earth"] },
+  bundles: {
+    ...(buildings ? { [buildings]: { wholeFeatures: true, priority: order ? 2 : 0 } } : {}),
+    ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, priority: order ? 1 : 0 } } : {}),
+    ...(dem ? { [dem]: { priority: order ? 3 : 0 } } : {}),
+  },
+});
 addProtocol("equaltiles-healpix", protocol.healpix);
 
 // Same layers as the Mercator example. "earth" stops at order 9 (grid zoom 12) in the OSM bundle,
@@ -37,6 +52,7 @@ style.layers.splice(ocean, 1,
 // Face coordinates run north-east (x) and north-west (y), so north is 45 degrees to the right of "up" in
 // the plane. A bearing of 45 turns the view so north is up.
 const map = new MaplibreMap({ container: "map", style, center: [139.767, 35.681], zoom: 10, bearing: 45, maxPitch: 85, hash: true });
+mapForCenter = map;
 map.addControl(new NavigationControl({ visualizePitch: true, visualizeRoll: true, showZoom: true, showCompass: true }));
 if (dem) map.addControl(new TerrainControl({ source: "dem-terrain", exaggeration: 1 }));
 const show = () => { document.getElementById("zoom")!.textContent = `z${map.getZoom().toFixed(1)}`; };

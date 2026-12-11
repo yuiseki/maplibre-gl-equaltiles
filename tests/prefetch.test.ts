@@ -166,3 +166,22 @@ describe("Protocol prefetch", () => {
     expect([...zs]).toEqual([13]);
   });
 });
+
+describe("Protocol prefetch of HEALPix tiles", () => {
+  it("prefetches the ancestors as grid tiles", async () => {
+    const calls: string[] = [];
+    const backend: Backend = {
+      tile: async () => new ArrayBuffer(0),
+      healpixTile: async (_b, z, x, y) => { calls.push(`tile ${z}/${x}/${y}`); return new ArrayBuffer(0); },
+      prefetch: async (_b, z, x, y, healpix) => { calls.push(`${healpix ? "healpix" : "mercator"} ${z}/${x}/${y}`); },
+      index: async () => index,
+    };
+    const p = new Protocol({ workers: 0, prefetch: { minZoom: 8, parallel: 1, idleMs: 0 } });
+    (p as unknown as { backend: Backend }).backend = backend;
+    await p.healpix({ url: "equaltiles-healpix://https://example.test/b/10/909/403" });
+    for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+    expect(calls[0]).toBe("tile 10/909/403");
+    expect(calls.slice(1).every((c) => c.startsWith("healpix "))).toBe(true);
+    expect(calls).toContain("healpix 9/454/201");
+  });
+});

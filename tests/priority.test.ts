@@ -152,3 +152,53 @@ describe("nearest the screen centre first", () => {
     await Promise.all(reqs);
   });
 });
+
+describe("HEALPix tiles", () => {
+  function makeHealpix(options: ConstructorParameters<typeof Protocol>[0]) {
+    const started: string[] = [];
+    const pending = new Map<string, () => void>();
+    const backend: Backend = {
+      tile: async () => { throw new Error("not a Mercator tile"); },
+      healpixTile: (base, z, x, y) => {
+        const key = `${base.split("/").pop()} ${z}/${x}/${y}`;
+        started.push(key);
+        return new Promise((res) => pending.set(key, () => res(new ArrayBuffer(0))));
+      },
+      prefetch: async () => {},
+      index: async () => index,
+    };
+    const p = new Protocol({ workers: 0, prefetch: false, ...options });
+    (p as unknown as { backend: Backend }).backend = backend;
+    return { p, started, pending };
+  }
+  const hurl = (b: string, t: string) => ({ url: `equaltiles-healpix://https://example.test/${b}/${t}` });
+
+  it("wait for the bundles before them, as Mercator tiles do", async () => {
+    const { p, started, pending } = makeHealpix({ bundles: { "https://example.test/base": { priority: 0 }, "https://example.test/dem": { priority: 3 } } });
+    const reqs = [p.healpix(hurl("dem", "13/10/10")), p.healpix(hurl("base", "13/10/10"))];
+    await turn();
+    expect(started).toEqual(["base 13/10/10"]);
+    pending.get("base 13/10/10")!();
+    await turn();
+    expect(started).toEqual(["base 13/10/10", "dem 13/10/10"]);
+    pending.get("dem 13/10/10")!();
+    await Promise.all(reqs);
+  });
+
+  it("start nearest the centre, measured on the ground from the grid tile's centre", async () => {
+    // Tokyo is in face 4 (E0); order 10 = grid zoom 13. Grid tiles of that face near Tokyo and far away.
+    const { lonLatToPlane } = await import("../src/healpix-crs.ts");
+    const [u, v] = lonLatToPlane(139.767, 35.681);
+    const z = 13, n = 2 ** 10;
+    const near = `${z}/${Math.floor(u * n)}/${Math.floor((1 - v) * n)}`;
+    const far = `${z}/${Math.floor(u * n) + 40}/${Math.floor((1 - v) * n) + 40}`;
+    const { p, started, pending } = makeHealpix({ parallelTiles: 1, center: () => [139.767, 35.681] });
+    const reqs = [p.healpix(hurl("base", far)), p.healpix(hurl("base", near))];
+    await turn();
+    expect(started).toEqual([`base ${near}`]);
+    pending.get(`base ${near}`)!();
+    await turn();
+    pending.get(`base ${far}`)!();
+    await Promise.all(reqs);
+  });
+});
