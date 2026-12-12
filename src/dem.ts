@@ -41,12 +41,27 @@ export function parseHpxd(b: Uint8Array): HpxdTile {
   if (flags & 1) {
     valid = new Uint8Array(n);
     count = 0;
-    for (let j = 0; j < n >> 3; j++) {
+    const bytes = n >> 3;
+    for (let j = 0; j < bytes; j++) {
       const m = b[p + j];
       if (m === 0) continue;
-      for (let bit = 0; bit < 8; bit++) if ((m >> bit) & 1) { valid[(j << 3) | bit] = 1; count++; }
+      const base = j << 3;
+      if (m === 0xff) {
+        valid[base] = 1; valid[base + 1] = 1; valid[base + 2] = 1; valid[base + 3] = 1;
+        valid[base + 4] = 1; valid[base + 5] = 1; valid[base + 6] = 1; valid[base + 7] = 1;
+        count += 8;
+        continue;
+      }
+      if (m & 1) { valid[base] = 1; count++; }
+      if (m & 2) { valid[base + 1] = 1; count++; }
+      if (m & 4) { valid[base + 2] = 1; count++; }
+      if (m & 8) { valid[base + 3] = 1; count++; }
+      if (m & 16) { valid[base + 4] = 1; count++; }
+      if (m & 32) { valid[base + 5] = 1; count++; }
+      if (m & 64) { valid[base + 6] = 1; count++; }
+      if (m & 128) { valid[base + 7] = 1; count++; }
     }
-    p += n >> 3;
+    p += bytes;
   }
   const q = new Int32Array(count), len = b.length;
   for (let k = 0; k < count; k++) {
@@ -56,8 +71,15 @@ export function parseHpxd(b: Uint8Array): HpxdTile {
       q[k] = (byte >>> 1) ^ -(byte & 1); // most differences fit in one byte
       continue;
     }
-    let v = byte & 0x7f;
-    let shift = 7;
+    if (p >= len) throw new Error("hpxd: truncated");
+    let byte2 = b[p++];
+    if (byte2 < 0x80) {
+      const v = (byte & 0x7f) | (byte2 << 7);
+      q[k] = (v >>> 1) ^ -(v & 1);
+      continue;
+    }
+    let v = (byte & 0x7f) | ((byte2 & 0x7f) << 7);
+    let shift = 14;
     do {
       if (p >= len) throw new Error("hpxd: truncated");
       byte = b[p++];
@@ -127,59 +149,153 @@ export function predictChild(parent: Float32Array, W: number, child: number, ste
   return out;
 }
 
+/** Cached (C0, C1, FX) tables per (W, ox) for masked decodeChildHeights. */
+const childColsCache = new Map<number, { C0: Int32Array; C1: Int32Array; FX: Float64Array }>();
+function childCols(W: number, ox: number) {
+  const key = (W << 1) | (ox > 0 ? 1 : 0);
+  let entry = childColsCache.get(key);
+  if (!entry) {
+    const W1 = W - 1;
+    const C0 = new Int32Array(W), C1 = new Int32Array(W), FX = new Float64Array(W);
+    for (let c = 0; c < W; c++) {
+      let u = ox + c * 0.5 - 0.25;
+      if (u < 0) u = 0; else if (u > W1) u = W1;
+      const c0 = u | 0;
+      C0[c] = c0; C1[c] = c0 < W1 ? c0 + 1 : W1; FX[c] = u - c0;
+    }
+    entry = { C0, C1, FX };
+    childColsCache.set(key, entry);
+  }
+  return entry;
+}
+
 /**
  * Fused child-tile decoder: computes the 2x parent prediction once per pixel, adds `q * step`
  * for valid pixels (rounded prediction, 0 where parent invalid), and writes smooth unrounded
  * parent values for invalid pixels — eliminating both intermediate prediction buffers.
+ * `parent` is always `Grid.fill` (NaN-free).
  */
 function decodeChildHeights(t: HpxdTile, parent: Float32Array, parentValid: Uint8Array | null, child: number): Float32Array {
-  const W = t.width, W1 = W - 1;
+  const W = t.width, W1 = W - 1, halfW = W >> 1;
   const out = new Float32Array(W * W);
-  const ox = (child & 1) * (W >> 1), oy = (child >> 1) * (W >> 1);
-  const C0 = new Int32Array(W), C1 = new Int32Array(W), FX = new Float64Array(W);
-  for (let c = 0; c < W; c++) {
-    let u = ox + c * 0.5 - 0.25;
-    if (u < 0) u = 0; else if (u > W1) u = W1;
-    const c0 = Math.floor(u);
-    C0[c] = c0; C1[c] = c0 < W1 ? c0 + 1 : W1; FX[c] = u - c0;
-  }
+  const ox = (child & 1) * halfW, oy = (child >> 1) * halfW;
   const div = t.div, invDiv = 1 / div;
   const qStep = (2 * t.tol + 1) / div;
   const q = t.q, childValid = t.valid;
   let k = 0;
+
+  if (!childValid && !parentValid && (W & 1) === 0 && W >= 4) {
+    // Fast unrolled pair path: interior pairs (c, c+1) share the same 4 parent samples with exact
+    // 0.75/0.25 and 0.25/0.75 weights (no C0/C1/FX lookup arrays needed).
+    const rightHalf = (child & 1) === 1;
+    for (let r = 0; r < W; r++) {
+      let v = oy + r * 0.5 - 0.25;
+      if (v < 0) v = 0; else if (v > W1) v = W1;
+      const r0 = v | 0, r1 = r0 < W1 ? r0 + 1 : W1, fy = v - r0, fy0 = 1 - fy;
+      const row0 = r0 * W, row1 = r1 * W, outRow = r * W;
+      let c = 1, pc = ox;
+      if (!rightHalf) {
+        const h0 = parent[row0] * fy0 + parent[row1] * fy;
+        out[outRow] = (div === 1 ? Math.round(h0) : Math.round(h0 * div) * invDiv) + q[k++] * qStep;
+      } else {
+        const i0 = halfW - 1;
+        const h0 = (parent[row0 + i0] * 0.25 + parent[row0 + halfW] * 0.75) * fy0 + (parent[row1 + i0] * 0.25 + parent[row1 + halfW] * 0.75) * fy;
+        out[outRow] = (div === 1 ? Math.round(h0) : Math.round(h0 * div) * invDiv) + q[k++] * qStep;
+      }
+      const cPairEnd = W - 1;
+      if (div === 1) {
+        for (; c < cPairEnd; c += 2, pc++) {
+          const p00 = parent[row0 + pc], p01 = parent[row0 + pc + 1];
+          const p10 = parent[row1 + pc], p11 = parent[row1 + pc + 1];
+          const ha = (p00 * 0.75 + p01 * 0.25) * fy0 + (p10 * 0.75 + p11 * 0.25) * fy;
+          const hb = (p00 * 0.25 + p01 * 0.75) * fy0 + (p10 * 0.25 + p11 * 0.75) * fy;
+          out[outRow + c] = Math.round(ha) + q[k++] * qStep;
+          out[outRow + c + 1] = Math.round(hb) + q[k++] * qStep;
+        }
+      } else {
+        for (; c < cPairEnd; c += 2, pc++) {
+          const p00 = parent[row0 + pc], p01 = parent[row0 + pc + 1];
+          const p10 = parent[row1 + pc], p11 = parent[row1 + pc + 1];
+          const ha = (p00 * 0.75 + p01 * 0.25) * fy0 + (p10 * 0.75 + p11 * 0.25) * fy;
+          const hb = (p00 * 0.25 + p01 * 0.75) * fy0 + (p10 * 0.25 + p11 * 0.75) * fy;
+          out[outRow + c] = Math.round(ha * div) * invDiv + q[k++] * qStep;
+          out[outRow + c + 1] = Math.round(hb * div) * invDiv + q[k++] * qStep;
+        }
+      }
+      if (!rightHalf) {
+        const p00 = parent[row0 + pc], p01 = parent[row0 + pc + 1];
+        const p10 = parent[row1 + pc], p11 = parent[row1 + pc + 1];
+        const hl = (p00 * 0.75 + p01 * 0.25) * fy0 + (p10 * 0.75 + p11 * 0.25) * fy;
+        out[outRow + W1] = (div === 1 ? Math.round(hl) : Math.round(hl * div) * invDiv) + q[k++] * qStep;
+      } else {
+        const hl = parent[row0 + W1] * fy0 + parent[row1 + W1] * fy;
+        out[outRow + W1] = (div === 1 ? Math.round(hl) : Math.round(hl * div) * invDiv) + q[k++] * qStep;
+      }
+    }
+    return out;
+  }
+
+  const { C0, C1, FX } = childCols(W, ox);
   for (let r = 0; r < W; r++) {
     let v = oy + r * 0.5 - 0.25;
     if (v < 0) v = 0; else if (v > W1) v = W1;
-    const r0 = Math.floor(v), r1 = r0 < W1 ? r0 + 1 : W1, fy = v - r0, fy0 = 1 - fy;
+    const r0 = v | 0, r1 = r0 < W1 ? r0 + 1 : W1, fy = v - r0, fy0 = 1 - fy;
     const row0 = r0 * W, row1 = r1 * W, outRow = r * W;
-    if (!childValid && !parentValid) {
+    if (childValid && !parentValid) {
       if (div === 1) {
         for (let c = 0; c < W; c++) {
-          const c0 = C0[c], c1 = C1[c], fx = FX[c], fx0 = 1 - fx;
+          const idx = outRow + c, c0 = C0[c], c1 = C1[c], fx = FX[c], fx0 = 1 - fx;
           const h = (parent[row0 + c0] * fx0 + parent[row0 + c1] * fx) * fy0 + (parent[row1 + c0] * fx0 + parent[row1 + c1] * fx) * fy;
-          out[outRow + c] = (h === h ? Math.round(h) : 0) + q[k++] * qStep;
+          out[idx] = childValid[idx] ? Math.round(h) + q[k++] * qStep : h;
         }
       } else {
         for (let c = 0; c < W; c++) {
-          const c0 = C0[c], c1 = C1[c], fx = FX[c], fx0 = 1 - fx;
+          const idx = outRow + c, c0 = C0[c], c1 = C1[c], fx = FX[c], fx0 = 1 - fx;
           const h = (parent[row0 + c0] * fx0 + parent[row0 + c1] * fx) * fy0 + (parent[row1 + c0] * fx0 + parent[row1 + c1] * fx) * fy;
-          out[outRow + c] = (h === h ? Math.round(h * div) * invDiv : 0) + q[k++] * qStep;
+          out[idx] = childValid[idx] ? Math.round(h * div) * invDiv + q[k++] * qStep : h;
+        }
+      }
+    } else if (!childValid && parentValid) {
+      if (div === 1) {
+        for (let c = 0; c < W; c++) {
+          const c0 = C0[c], c1 = C1[c];
+          const i00 = row0 + c0, i01 = row0 + c1, i10 = row1 + c0, i11 = row1 + c1;
+          if (!(parentValid[i00] && parentValid[i01] && parentValid[i10] && parentValid[i11])) {
+            out[outRow + c] = q[k++] * qStep;
+          } else {
+            const fx = FX[c], fx0 = 1 - fx;
+            const h = (parent[i00] * fx0 + parent[i01] * fx) * fy0 + (parent[i10] * fx0 + parent[i11] * fx) * fy;
+            out[outRow + c] = Math.round(h) + q[k++] * qStep;
+          }
+        }
+      } else {
+        for (let c = 0; c < W; c++) {
+          const c0 = C0[c], c1 = C1[c];
+          const i00 = row0 + c0, i01 = row0 + c1, i10 = row1 + c0, i11 = row1 + c1;
+          if (!(parentValid[i00] && parentValid[i01] && parentValid[i10] && parentValid[i11])) {
+            out[outRow + c] = q[k++] * qStep;
+          } else {
+            const fx = FX[c], fx0 = 1 - fx;
+            const h = (parent[i00] * fx0 + parent[i01] * fx) * fy0 + (parent[i10] * fx0 + parent[i11] * fx) * fy;
+            out[outRow + c] = Math.round(h * div) * invDiv + q[k++] * qStep;
+          }
         }
       }
     } else {
       for (let c = 0; c < W; c++) {
         const idx = outRow + c;
-        const c0 = C0[c], c1 = C1[c], fx = FX[c], fx0 = 1 - fx;
+        const c0 = C0[c], c1 = C1[c];
         const i00 = row0 + c0, i01 = row0 + c1, i10 = row1 + c0, i11 = row1 + c1;
-        const h = (parent[i00] * fx0 + parent[i01] * fx) * fy0 + (parent[i10] * fx0 + parent[i11] * fx) * fy;
-        if (childValid && !childValid[idx]) {
-          out[idx] = h === h ? h : 0;
-          continue;
+        if (!childValid![idx]) {
+          const fx = FX[c], fx0 = 1 - fx;
+          out[idx] = (parent[i00] * fx0 + parent[i01] * fx) * fy0 + (parent[i10] * fx0 + parent[i11] * fx) * fy;
+        } else if (!(parentValid![i00] && parentValid![i01] && parentValid![i10] && parentValid![i11])) {
+          out[idx] = q[k++] * qStep;
+        } else {
+          const fx = FX[c], fx0 = 1 - fx;
+          const h = (parent[i00] * fx0 + parent[i01] * fx) * fy0 + (parent[i10] * fx0 + parent[i11] * fx) * fy;
+          out[idx] = (div === 1 ? Math.round(h) : Math.round(h * div) * invDiv) + q[k++] * qStep;
         }
-        let pred: number;
-        if (parentValid && !(parentValid[i00] && parentValid[i01] && parentValid[i10] && parentValid[i11])) pred = 0;
-        else pred = h === h ? (div === 1 ? Math.round(h) : Math.round(h * div) * invDiv) : 0;
-        out[idx] = pred + q[k++] * qStep;
       }
     }
   }
