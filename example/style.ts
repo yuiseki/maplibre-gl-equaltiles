@@ -6,7 +6,7 @@ import type { FillExtrusionLayerSpecification, HillshadeLayerSpecification, Styl
  * when `buildingsUrl` is given, and hill shading from an EqualTiles elevation bundle when `demUrl` is
  * given (its source "dem-terrain" can carry 3D terrain).
  */
-export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underlay = true, plusUrl?: string, demUrl?: string): StyleSpecification {
+export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underlay = true, plusUrl?: string, demUrl?: string, landcoverUrl?: string): StyleSpecification {
   const road = (id: string, filter: unknown[], color: string, width: [number, number, number, number]) => ({
     id,
     type: "line" as const,
@@ -26,6 +26,8 @@ export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underl
       equaltiles: { type: "vector", url: sourceUrl },
       // Green areas (landuse: park, grass, forest, ...) and place names, which the base bundle lacks.
       ...(plusUrl ? { plus: { type: "vector" as const, url: plusUrl } } : {}),
+      // Low-zoom global landcover (Norder 0-5) so green areas stay visible below z6.
+      ...(landcoverUrl ? { landcover: { type: "vector" as const, url: landcoverUrl } } : {}),
       // Land from the coarse tiles only (maxzoom 6), always loaded and stretched under the detailed
       // map, so a zoom-out never shows bare ocean while the detailed tiles are on their way.
       // Elevation as Terrarium tiles: one source for hill shading, one for 3D terrain (the plugin
@@ -39,6 +41,17 @@ export function equalTilesStyle(sourceUrl: string, buildingsUrl?: string, underl
       { id: "ocean", type: "background", paint: { "background-color": "#a9cbe0" } },
       ...(underlay ? [{ id: "earth-low", type: "fill" as const, source: "earth-low", "source-layer": "earth", maxzoom: 11, paint: { "fill-color": "#f2efe6" } }] : []),
       { id: "earth", type: "fill", source: "equaltiles", "source-layer": "earth", paint: { "fill-color": "#f2efe6" } },
+      ...(landcoverUrl ? [{
+        id: "landcover",
+        type: "fill" as const,
+        source: "landcover",
+        "source-layer": "landuse",
+        maxzoom: 6,
+        paint: {
+          "fill-color": ["match", ["get", "kind"], ["forest", "wood"], "#d6e6c8", ["park", "grass", "garden"], "#dcebcd", "farmland", "#e8ebd5", "glacier", "#f5f8fa", "sand", "#ede6d6", "#ebe7dc"] as never,
+          "fill-opacity": 0.8,
+        },
+      }] : []),
       { id: "landuse", type: "fill", source: plusUrl ? "plus" : "equaltiles", "source-layer": "landuse", paint: { "fill-color": ["match", ["get", "kind"], ["forest", "wood"], "#d6e6c8", ["park", "grass", "garden"], "#dcebcd", "#ebe7dc"], "fill-opacity": 0.8 } },
       ...(demUrl ? [<HillshadeLayerSpecification>{
         id: "hillshade",
@@ -98,4 +111,10 @@ export function plusBundle(params: URLSearchParams): string | undefined {
 export function demBundle(params: URLSearchParams): string | undefined {
   const d = params.get("dem") ?? "https://tiles.equaltiles.org/dem-world";
   return d === "none" ? undefined : d;
+}
+
+/** Low-zoom global landcover bundle (Norder 0-5) from ?landcover=: Daylight Landcover (default), a URL, or none. */
+export function landcoverBundle(params: URLSearchParams): string | undefined {
+  const l = params.get("landcover") ?? "https://z.yuiseki.net/static/equaltiles/yuiseki/daylight-landcover";
+  return l === "none" ? undefined : l;
 }

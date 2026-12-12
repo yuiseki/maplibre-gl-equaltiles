@@ -3,7 +3,7 @@ import { addProjection, addProtocol, Map as MaplibreMap, setWorkerUrl, TerrainCo
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { healpixCrs, Protocol } from "../src/index.ts";
-import { buildingsBundle, demBundle, equalTilesStyle, plusBundle } from "./style.ts";
+import { buildingsBundle, demBundle, equalTilesStyle, landcoverBundle, plusBundle } from "./style.ts";
 import { TrueNorthNavigationControl } from "./compass.ts";
 import { HEALPIX_BEARING, healpixNorth, linkTo } from "./switch.ts";
 
@@ -13,6 +13,7 @@ const params = new URLSearchParams(location.search);
 const bundle = params.get("bundle") ?? "https://tiles.equaltiles.org/osm-world-base-mlt";
 const buildings = buildingsBundle(params);
 const plus = plusBundle(params);
+const landcover = landcoverBundle(params);
 const dem = demBundle(params);
 // As in the Mercator example: bundles load in turn (base map, green areas and names, buildings,
 // elevation; ?order=0 loads them all at once), tiles nearest the screen centre first, ?parallel= at
@@ -30,6 +31,7 @@ const protocol = new Protocol({
     // ?bldminzoom= sets the first grid zoom, ?bldarea= drops buildings under that many square pixels.
     ...(buildings ? { [buildings]: { wholeFeatures: true, minZoom: Number(params.get("bldminzoom") ?? 13), floorMinArea: Number(params.get("bldarea") ?? 0), priority: order ? 2 : 0 } } : {}),
     ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, priority: order ? 1 : 0 } } : {}),
+    ...(landcover ? { [landcover]: { priority: order ? 1 : 0 } } : {}),
     ...(dem ? { [dem]: { priority: order ? 3 : 0 } } : {}),
   },
 });
@@ -37,7 +39,7 @@ addProtocol("equaltiles-healpix", protocol.healpix);
 
 // Same layers as the Mercator example. "earth" stops at order 9 (grid zoom 12) in the OSM bundle,
 // so it gets its own source with maxzoom 12 and MapLibre overzooms it.
-const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`, buildings && `equaltiles-healpix://${buildings}`, false, plus && `equaltiles-healpix://${plus}`, dem && `equaltiles-healpix://${dem}`);
+const style: StyleSpecification = equalTilesStyle(`equaltiles-healpix://${bundle}`, buildings && `equaltiles-healpix://${buildings}`, false, plus && `equaltiles-healpix://${plus}`, dem && `equaltiles-healpix://${dem}`, landcover && `equaltiles-healpix://${landcover}`);
 // 3D terrain is on unless ?terrain=0 (the terrain button toggles it).
 if (dem && params.get("terrain") !== "0") style.terrain = { source: "dem-terrain", exaggeration: 1 };
 style.projection = { type: "custom:healpix" } as never;
@@ -47,6 +49,10 @@ for (const l of style.layers) if (l.id === "earth") (l as { source: string }).so
 if (plus) {
   style.sources["plus-landuse"] = { type: "vector", tiles: [`equaltiles-healpix://${plus}/{z}/{x}/{y}`], minzoom: 0, maxzoom: 13 };
   for (const l of style.layers) if (l.id === "landuse") (l as { source: string }).source = "plus-landuse";
+}
+// Low-zoom landcover covers Norder 0-5 (grid zoom 0-8); plus takes over at Norder 6 (grid zoom 9).
+if (landcover) {
+  for (const l of style.layers) if (l.id === "landcover") (l as { maxzoom?: number }).maxzoom = 9;
 }
 // Outside the 12 faces the plane is not the Earth: paint the ocean from the "healpix" face layer instead.
 const ocean = style.layers.findIndex((l) => l.id === "ocean");

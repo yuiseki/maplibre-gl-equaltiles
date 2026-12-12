@@ -2,7 +2,7 @@ import { addProtocol, GlobeControl, Map as MaplibreMap, NavigationControl, prewa
 import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { Protocol, shiftStyleZoom } from "../src/index.ts";
-import { buildingsBundle, demBundle, equalTilesStyle, plusBundle } from "./style.ts";
+import { buildingsBundle, demBundle, equalTilesStyle, landcoverBundle, plusBundle } from "./style.ts";
 import { linkTo } from "./switch.ts";
 
 // maplibre-gl v6 under a bundler needs the worker URL, or it silently draws only the background.
@@ -22,6 +22,7 @@ const configuredOffset = params.has("orderoffset") ? Number(params.get("orderoff
 const initialOffset = Number.isFinite(configuredOffset) ? configuredOffset : undefined;
 const buildings = buildingsBundle(params);
 const plus = plusBundle(params);
+const landcover = landcoverBundle(params);
 const dem = demBundle(params);
 // Bundles load in turn: base map, then green areas and names, buildings, elevation. ?order=0 loads
 // them all at once.
@@ -54,6 +55,7 @@ const protocol = new Protocol({
     // stops drawing them at z12.
     ...(buildings ? { [buildings]: { wholeFeatures: true, minZoom: Number(params.get("bldminzoom") ?? 12), floorMinArea: Number(params.get("bldarea") ?? 0), priority: order ? 2 : 0 } } : {}),
     ...(plus ? { [plus]: { layerMaxOrder: { landuse: 10 }, layerMinOrder: { landuse: 6 }, priority: order ? 1 : 0 } } : {}),
+    ...(landcover ? { [landcover]: { priority: order ? 1 : 0 } } : {}),
     ...(dem ? { [dem]: { priority: order ? 3 : 0 } } : {}),
   },
 });
@@ -74,7 +76,7 @@ if (params.get("trace") === "1") {
 } else addProtocol("equaltiles", protocol.tile);
 
 // ?labels=0 hides place names (for measuring what labels cost).
-const style = params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0", plus && `equaltiles://${plus}`, dem && `equaltiles://${dem}`);
+const style = params.get("style") ?? equalTilesStyle(`equaltiles://${bundle}`, buildings && `equaltiles://${buildings}`, params.get("underlay") !== "0", plus && `equaltiles://${plus}`, dem && `equaltiles://${dem}`, landcover && `equaltiles://${landcover}`);
 // 3D terrain is on unless ?terrain=0 (the terrain button toggles it).
 if (dem && params.get("terrain") !== "0" && typeof style !== "string") style.terrain = { source: "dem-terrain", exaggeration: 1 };
 if (params.get("labels") === "0" && typeof style !== "string") style.layers = style.layers.filter((l) => l.type !== "symbol");
@@ -95,14 +97,14 @@ if (typeof style !== "string") {
   document.getElementById("concentration")!.hidden = false;
   const slider = document.getElementById("concentration-shift") as HTMLInputElement;
   const value = document.getElementById("concentration-value") as HTMLOutputElement;
-  const sources = ["equaltiles", "plus", "buildings", "earth-low"];
+  const sources = ["equaltiles", "plus", "buildings", "earth-low", "landcover"];
   slider.addEventListener("input", () => {
     value.value = slider.valueAsNumber > 0 ? `+${slider.value}` : slider.value;
   });
   // Apply the style and request fresh tiles together when the control is released.
   slider.addEventListener("change", () => {
     const shift = slider.valueAsNumber;
-    for (const url of new Set([bundle, plus, buildings])) {
+    for (const url of new Set([bundle, plus, buildings, landcover])) {
       if (url) protocol.setOrderOffset(url, shift === 0 ? undefined : (initialOffset ?? -0.5) + shift);
     }
     const next = shiftStyleZoom(style, shift);
