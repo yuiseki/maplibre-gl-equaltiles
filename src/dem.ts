@@ -429,17 +429,17 @@ export class DemArchive {
         for (let c = 0; c < S; c++) {
           const tt = tts[c];
           const jP = 0.5 + tt - z75, jM = 0.5 + tt + z75;
-          const ifp = Math.floor(jP), ifm = Math.floor(jM);
+          const ifp = jP | 0, ifm = jM | 0;
           const face = ifp === ifm ? (ifp | 4) : ifp < ifm ? ifp : ifm + 8;
           let fx = jM - ifm, fy = 1 - (jP - ifp);
           if (fx < 0) fx = 0; else if (fx >= 1) fx = maxCoord;
           if (fy < 0) fy = 0; else if (fy >= 1) fy = maxCoord;
           const i = rowOff + c, gx = fx * N - 0.5, gy = fy * N - 0.5;
           faces[i] = face; gxs[i] = gx; gys[i] = gy;
-          const c0 = gx < 0 ? 0 : Math.floor(gx), r0 = gy < 0 ? 0 : Math.floor(gy);
+          const c0 = gx < 0 ? 0 : gx | 0, r0 = gy < 0 ? 0 : gy | 0;
           const c1 = c0 + 1 < last ? c0 + 1 : last, r1 = r0 + 1 < last ? r0 + 1 : last;
           add(face, c0 < last ? c0 : last, r0 < last ? r0 : last);
-          if ((isPow2 ? (c1 & wMask) === 0 || (r1 & wMask) === 0 : (c1 % W) === 0 || (r1 % W) === 0)) {
+          if (isPow2 ? (c1 & wMask) === 0 || (r1 & wMask) === 0 : (c1 % W) === 0 || (r1 % W) === 0) {
             add(face, c1, r0); add(face, c0, r1); add(face, c1, r1);
           }
         }
@@ -454,10 +454,10 @@ export class DemArchive {
           if (fy < 0) fy = 0; else if (fy >= 1) fy = maxCoord;
           const i = rowOff + c, gx = fx * N - 0.5, gy = fy * N - 0.5;
           faces[i] = face; gxs[i] = gx; gys[i] = gy;
-          const c0 = gx < 0 ? 0 : Math.floor(gx), r0 = gy < 0 ? 0 : Math.floor(gy);
+          const c0 = gx < 0 ? 0 : gx | 0, r0 = gy < 0 ? 0 : gy | 0;
           const c1 = c0 + 1 < last ? c0 + 1 : last, r1 = r0 + 1 < last ? r0 + 1 : last;
           add(face, c0 < last ? c0 : last, r0 < last ? r0 : last);
-          if ((isPow2 ? (c1 & wMask) === 0 || (r1 & wMask) === 0 : (c1 % W) === 0 || (r1 % W) === 0)) {
+          if (isPow2 ? (c1 & wMask) === 0 || (r1 & wMask) === 0 : (c1 % W) === 0 || (r1 % W) === 0) {
             add(face, c1, r0); add(face, c0, r1); add(face, c1, r1);
           }
         }
@@ -479,51 +479,86 @@ export class DemArchive {
       const s = 2 ** d, gw = g.width;
       let u = (cx + 0.5) / s - 0.5 - (tx >> d) * gw, v = (cy + 0.5) / s - 0.5 - (ty >> d) * gw;
       u = u < 0 ? 0 : u > gw - 1 ? gw - 1 : u; v = v < 0 ? 0 : v > gw - 1 ? gw - 1 : v;
-      const u0 = Math.floor(u), v0 = Math.floor(v), u1 = u0 < gw - 1 ? u0 + 1 : gw - 1, v1 = v0 < gw - 1 ? v0 + 1 : gw - 1, fu = u - u0, fv = v - v0;
+      const u0 = u | 0, v0 = v | 0, u1 = u0 < gw - 1 ? u0 + 1 : gw - 1, v1 = v0 < gw - 1 ? v0 + 1 : gw - 1, fu = u - u0, fv = v - v0;
       const f = g.fill;
       return (f[v0 * gw + u0] * (1 - fu) + f[v0 * gw + u1] * fu) * (1 - fv) + (f[v1 * gw + u0] * (1 - fu) + f[v1 * gw + u1] * fu) * fv;
     };
     const rgb = new Uint8Array(S * S * 3);
     let lastKey = -1, lastGrid: Grid | null | undefined;
-    const total = S * S;
-    for (let i = 0; i < total; i++) {
-      const face = faces[i], gx = gxs[i], gy = gys[i];
-      const c0 = Math.floor(gx), r0 = Math.floor(gy), fx = gx - c0, fy = gy - r0;
-      let h: number;
-      if (c0 >= 0 && r0 >= 0) {
-        const tx = isPow2 ? c0 >> wShift : Math.floor(c0 / W);
-        const ty = isPow2 ? r0 >> wShift : Math.floor(r0 / W);
-        const lc = isPow2 ? c0 & wMask : c0 - tx * W;
-        const lr = isPow2 ? r0 & wMask : r0 - ty * W;
-        if (lc < W - 1 && lr < W - 1) {
-          // All four neighbours in one tile: read it directly (same sums as value()).
-          const key = (face * tilesPerFace + ty) * tilesPerFace + tx;
-          if (key !== lastKey) { lastKey = key; lastGrid = grids.get(key); }
-          const g = lastGrid;
-          if (g && g.order === k) {
-            const f = g.fill, j = lr * W + lc, fx0 = 1 - fx;
-            h = (f[j] * fx0 + f[j + 1] * fx) * (1 - fy) + (f[j + W] * fx0 + f[j + W + 1] * fx) * fy;
-            let tv = h + 32768;
-            if (!(tv > 0)) tv = 0; else if (tv > 65535.99) tv = 65535.99;
-            const whole = Math.floor(tv);
-            const o = i * 3;
-            rgb[o] = whole >> 8;
-            rgb[o + 1] = whole & 255;
-            rgb[o + 2] = Math.floor((tv - whole) * 256);
-            continue;
+    const total = S * S, W1 = W - 1;
+    if (isPow2) {
+      for (let i = 0, o = 0; i < total; i++, o += 3) {
+        const face = faces[i], gx = gxs[i], gy = gys[i];
+        const c0 = gx >= 0 ? gx | 0 : Math.floor(gx);
+        const r0 = gy >= 0 ? gy | 0 : Math.floor(gy);
+        const fx = gx - c0, fy = gy - r0;
+        let h: number;
+        if (c0 >= 0 && r0 >= 0) {
+          const lc = c0 & wMask, lr = r0 & wMask;
+          if (lc < W1 && lr < W1) {
+            const key = (face * tilesPerFace + (r0 >> wShift)) * tilesPerFace + (c0 >> wShift);
+            if (key !== lastKey) { lastKey = key; lastGrid = grids.get(key); }
+            const g = lastGrid;
+            if (!g) { rgb[o] = 128; continue; }
+            if (g.order === k) {
+              const f = g.fill, j = (lr << wShift) + lc, fx0 = 1 - fx;
+              h = (f[j] * fx0 + f[j + 1] * fx) * (1 - fy) + (f[j + W] * fx0 + f[j + W + 1] * fx) * fy;
+              let tv = h + 32768;
+              if (!(tv > 0)) tv = 0; else if (tv > 65535.99) tv = 65535.99;
+              const whole = tv | 0;
+              rgb[o] = whole >> 8;
+              rgb[o + 1] = whole & 255;
+              rgb[o + 2] = ((tv - whole) * 256) | 0;
+              continue;
+            }
           }
         }
+        const fx0 = 1 - fx;
+        h = (value(face, c0, r0) * fx0 + value(face, c0 + 1, r0) * fx) * (1 - fy)
+          + (value(face, c0, r0 + 1) * fx0 + value(face, c0 + 1, r0 + 1) * fx) * fy;
+        let tv = h + 32768;
+        if (!(tv > 0)) tv = 0; else if (tv > 65535.99) tv = 65535.99;
+        const whole = tv | 0;
+        rgb[o] = whole >> 8;
+        rgb[o + 1] = whole & 255;
+        rgb[o + 2] = ((tv - whole) * 256) | 0;
       }
-      const fx0 = 1 - fx;
-      h = (value(face, c0, r0) * fx0 + value(face, c0 + 1, r0) * fx) * (1 - fy)
-        + (value(face, c0, r0 + 1) * fx0 + value(face, c0 + 1, r0 + 1) * fx) * fy;
-      let tv = h + 32768;
-      if (!(tv > 0)) tv = 0; else if (tv > 65535.99) tv = 65535.99;
-      const whole = Math.floor(tv);
-      const o = i * 3;
-      rgb[o] = whole >> 8;
-      rgb[o + 1] = whole & 255;
-      rgb[o + 2] = Math.floor((tv - whole) * 256);
+    } else {
+      for (let i = 0, o = 0; i < total; i++, o += 3) {
+        const face = faces[i], gx = gxs[i], gy = gys[i];
+        const c0 = Math.floor(gx), r0 = Math.floor(gy), fx = gx - c0, fy = gy - r0;
+        let h: number;
+        if (c0 >= 0 && r0 >= 0) {
+          const tx = Math.floor(c0 / W), ty = Math.floor(r0 / W);
+          const lc = c0 - tx * W, lr = r0 - ty * W;
+          if (lc < W1 && lr < W1) {
+            const key = (face * tilesPerFace + ty) * tilesPerFace + tx;
+            if (key !== lastKey) { lastKey = key; lastGrid = grids.get(key); }
+            const g = lastGrid;
+            if (!g) { rgb[o] = 128; continue; }
+            if (g.order === k) {
+              const f = g.fill, j = lr * W + lc, fx0 = 1 - fx;
+              h = (f[j] * fx0 + f[j + 1] * fx) * (1 - fy) + (f[j + W] * fx0 + f[j + W + 1] * fx) * fy;
+              let tv = h + 32768;
+              if (!(tv > 0)) tv = 0; else if (tv > 65535.99) tv = 65535.99;
+              const whole = tv | 0;
+              rgb[o] = whole >> 8;
+              rgb[o + 1] = whole & 255;
+              rgb[o + 2] = ((tv - whole) * 256) | 0;
+              continue;
+            }
+          }
+        }
+        const fx0 = 1 - fx;
+        h = (value(face, c0, r0) * fx0 + value(face, c0 + 1, r0) * fx) * (1 - fy)
+          + (value(face, c0, r0 + 1) * fx0 + value(face, c0 + 1, r0 + 1) * fx) * fy;
+        let tv = h + 32768;
+        if (!(tv > 0)) tv = 0; else if (tv > 65535.99) tv = 65535.99;
+        const whole = tv | 0;
+        rgb[o] = whole >> 8;
+        rgb[o + 1] = whole & 255;
+        rgb[o + 2] = ((tv - whole) * 256) | 0;
+      }
     }
     return encodePng(S, S, rgb);
   }

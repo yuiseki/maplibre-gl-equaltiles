@@ -101,6 +101,9 @@ function cleanProps(props: Record<string, unknown>): Record<string, PropValue> {
 const D2R = Math.PI / 180;
 const S_MAX = Math.sin(MAX_MERCATOR_LAT * D2R);
 const INV_4PI = 1 / (4 * Math.PI), INV_2PI = 1 / (2 * Math.PI);
+const PI_4 = Math.PI / 4;
+const JRLL = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4];
+const JPLL = [1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7];
 const zphi = [0, 0];
 
 /**
@@ -133,46 +136,55 @@ export function projectTile(source: SourceLayer[] | FlatLayer[], order: number, 
   faceToMercator(cell.face, (cell.ix + 0.5) / n, (cell.iy + 0.5) / n, m);
   const ax = m[0], ay = m[1];
   const face = cell.face, ix = cell.ix, iy = cell.iy, invN = 1 / n;
+  const jrll = JRLL[face], jpll = JPLL[face], eq = face >= 4 && face < 8;
   let vertices = 0, minX = Infinity, maxX = -Infinity;
   const out: ProjectedLayer[] = [];
   for (const layer of layers) {
     if (keep && !keep(layer.name)) continue;
     const E = layer.extent, invE = 1 / E, src = layer.coords, ps = layer.partStart, fs = layer.featureStart;
-    const typeOf = (t: number) => (t === 0 || t === 3 ? MVT_POINT : t === 1 || t === 4 ? MVT_LINESTRING : t === 2 || t === 5 ? MVT_POLYGON : 0);
-    /** Vertices of source part p (without a repeated closing point, for rings). */
-    const lenOf = (p: number, closed: boolean) => {
-      const b = ps[p], len = ps[p + 1] - b;
-      return closed && len > 1 && src[2 * b] === src[2 * (b + len - 1)] && src[2 * b + 1] === src[2 * (b + len - 1) + 1] ? len - 1 : len;
-    };
-    // A long segment also gets points along it, straight in face coordinates: the base bundle cuts
-    // polygons at tile edges with straight face lines and leaves long cuts as one segment, with
-    // zero-width bridges back along the same edge; drawn straight in Mercator (or lon/lat) those open
-    // into slivers.
-    const stepsOf = (b: number, i: number, j: number) => Math.max(1, Math.ceil(Math.max(Math.abs(src[2 * (b + j)] - src[2 * (b + i)]), Math.abs(src[2 * (b + j) + 1] - src[2 * (b + i) + 1])) / MAX_SEGMENT));
+    const nFeatures = layer.features.length;
     // First pass: how many parts and vertices come out.
     let np = 0, nv = 0;
-    for (let fi = 0; fi < layer.features.length; fi++) {
-      const type = typeOf(layer.features[fi].type);
+    for (let fi = 0; fi < nFeatures; fi++) {
+      const t = layer.features[fi].type;
+      const type = t === 0 || t === 3 ? MVT_POINT : t === 1 || t === 4 ? MVT_LINESTRING : t === 2 || t === 5 ? MVT_POLYGON : 0;
       if (!type) continue;
-      for (let p = fs[fi]; p < fs[fi + 1]; p++) {
-        if (type === MVT_POINT) { const k = ps[p + 1] - ps[p]; np += k; nv += k; continue; }
-        const closed = type === MVT_POLYGON, len = lenOf(p, closed), b = ps[p];
+      for (let p = fs[fi], pEnd = fs[fi + 1]; p < pEnd; p++) {
+        const b = ps[p], rawLen = ps[p + 1] - b;
+        if (type === MVT_POINT) { np += rawLen; nv += rawLen; continue; }
+        const closed = type === MVT_POLYGON;
+        const len = closed && rawLen > 1 && src[b << 1] === src[(b + rawLen - 1) << 1] && src[(b << 1) + 1] === src[((b + rawLen - 1) << 1) + 1] ? rawLen - 1 : rawLen;
         np++; nv += len;
-        for (let i = 0; i < (closed ? len : len - 1); i++) nv += stepsOf(b, i, i + 1 === len ? 0 : i + 1) - 1;
+        const segs = closed ? len : len - 1;
+        for (let i = 0; i < segs; i++) {
+          const i2 = (b + i) << 1, j2 = (b + (i + 1 === len ? 0 : i + 1)) << 1;
+          const dx = Math.abs(src[j2] - src[i2]), dy = Math.abs(src[j2 + 1] - src[i2 + 1]);
+          if (dx > MAX_SEGMENT || dy > MAX_SEGMENT) nv += Math.ceil((dx > dy ? dx : dy) / MAX_SEGMENT) - 1;
+        }
       }
     }
     const features: ProjectedLayer["features"] = [];
-    const featureStart = new Uint32Array(layer.features.length + 1), partStart = new Uint32Array(np + 1);
+    const featureStart = new Uint32Array(nFeatures + 1), partStart = new Uint32Array(np + 1);
     const coords = new Float32Array(2 * nv), bbox = new Float32Array(4 * np), outer = new Uint8Array(np);
-    let w = 0, q = 0;
-    /** Appends one vertex at source position (sx, sy); returns its x as stored. */
-    let prevX = ax;
+    let w = 0, q = 0, prevX = ax;
     const put = (sx: number, sy: number) => {
-      faceToMercator(face, (ix + sx * invE) * invN, (iy + sy * invE) * invN, m);
-      let mx = m[0];
-      mx += Math.round(prevX - mx); // keep longitudes continuous (across the antimeridian)
+      const fx = (ix + sx * invE) * invN, fy = (iy + sy * invE) * invN;
+      const jr = jrll - fx - fy;
+      let nr: number, z: number;
+      if (jr < 1 && !eq) { nr = jr; z = 1 - nr * nr / 3; }
+      else if (jr > 3 && !eq) { nr = 4 - jr; z = nr * nr / 3 - 1; }
+      else { nr = 1; z = (2 - jr) * 2 / 3; }
+      let tmp = jpll * nr + fx - fy;
+      if (tmp < 0) tmp += 8 * nr;
+      if (tmp >= 8 * nr) tmp -= 8 * nr;
+      const phi = nr < 1e-15 ? 0 : PI_4 * tmp / nr;
+      let mx = phi * INV_2PI + 0.5;
+      if (mx >= 1) mx -= 1;
+      const zc = z > S_MAX ? S_MAX : z < -S_MAX ? -S_MAX : z;
+      const my = 0.5 - Math.log((1 + zc) / (1 - zc)) * INV_4PI;
+      mx += Math.round(prevX - mx);
       prevX = mx;
-      coords[w] = (mx - ax) * n; coords[w + 1] = (m[1] - ay) * n;
+      coords[w] = (mx - ax) * n; coords[w + 1] = (my - ay) * n;
       w += 2;
     };
     const closePart = (from: number) => {
@@ -181,33 +193,48 @@ export function projectTile(source: SourceLayer[] | FlatLayer[], order: number, 
         const x = coords[i], y = coords[i + 1];
         if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
       }
-      bbox[4 * q] = bx0; bbox[4 * q + 1] = by0; bbox[4 * q + 2] = bx1; bbox[4 * q + 3] = by1;
+      const q4 = q << 2;
+      bbox[q4] = bx0; bbox[q4 + 1] = by0; bbox[q4 + 2] = bx1; bbox[q4 + 3] = by1;
       if (bx0 < minX) minX = bx0; if (bx1 > maxX) maxX = bx1;
       q++;
       partStart[q] = w >> 1;
     };
-    for (let fi = 0; fi < layer.features.length; fi++) {
-      const f = layer.features[fi], type = typeOf(f.type);
+    for (let fi = 0; fi < nFeatures; fi++) {
+      const f = layer.features[fi], t = f.type;
+      const type = t === 0 || t === 3 ? MVT_POINT : t === 1 || t === 4 ? MVT_LINESTRING : t === 2 || t === 5 ? MVT_POLYGON : 0;
       if (!type) continue;
       featureStart[features.length] = q;
-      for (let p = fs[fi]; p < fs[fi + 1]; p++) {
-        const b = ps[p];
+      for (let p = fs[fi], pEnd = fs[fi + 1]; p < pEnd; p++) {
+        const b = ps[p], rawLen = ps[p + 1] - b;
         if (type === MVT_POINT) {
-          // Every vertex is a part of its own.
-          for (let v = b; v < ps[p + 1]; v++) { const from = w; prevX = ax; put(src[2 * v], src[2 * v + 1]); closePart(from); }
+          for (let v = b, vEnd = ps[p + 1]; v < vEnd; v++) {
+            const from = w; prevX = ax;
+            put(src[v << 1], src[(v << 1) + 1]);
+            closePart(from);
+          }
           continue;
         }
-        const closed = type === MVT_POLYGON, len = lenOf(p, closed), from = w;
+        const closed = type === MVT_POLYGON;
+        const len = closed && rawLen > 1 && src[b << 1] === src[(b + rawLen - 1) << 1] && src[(b << 1) + 1] === src[((b + rawLen - 1) << 1) + 1] ? rawLen - 1 : rawLen;
+        const from = w;
         prevX = ax;
         let area = 0;
         for (let i = 0; i < len; i++) {
-          const vx = src[2 * (b + i)], vy = src[2 * (b + i) + 1];
+          const i2 = (b + i) << 1;
+          const vx = src[i2], vy = src[i2 + 1];
           put(vx, vy);
-          if (closed) { const k = b + (i === 0 ? len - 1 : i - 1); area += (src[2 * k] - vx) * (vy + src[2 * k + 1]); }
+          if (closed) {
+            const k2 = (b + (i === 0 ? len - 1 : i - 1)) << 1;
+            area += (src[k2] - vx) * (vy + src[k2 + 1]);
+          }
           if (!closed && i === len - 1) continue;
-          const j = i + 1 === len ? 0 : i + 1, wx = src[2 * (b + j)], wy = src[2 * (b + j) + 1];
-          const steps = stepsOf(b, i, j);
-          for (let s = 1; s < steps; s++) put(vx + ((wx - vx) * s) / steps, vy + ((wy - vy) * s) / steps);
+          const j2 = (b + (i + 1 === len ? 0 : i + 1)) << 1;
+          const wx = src[j2], wy = src[j2 + 1];
+          const dx = Math.abs(wx - vx), dy = Math.abs(wy - vy);
+          if (dx > MAX_SEGMENT || dy > MAX_SEGMENT) {
+            const steps = Math.ceil((dx > dy ? dx : dy) / MAX_SEGMENT);
+            for (let s = 1; s < steps; s++) put(vx + ((wx - vx) * s) / steps, vy + ((wy - vy) * s) / steps);
+          }
         }
         if (closed) outer[q] = area > 0 ? 1 : 0; // counter-clockwise in source (y up) = outer (SPEC.md)
         closePart(from);
@@ -229,20 +256,25 @@ const outBuf = new Pairs(new Int32Array(1 << 12)), roundBuf = new Pairs(new Int3
 
 /** Rounds part vertices from .. to - 1 into output coordinates in `out`, dropping repeated points. */
 function toOutput(c: Float32Array, from: number, to: number, A: number, B: number, S: number, closed: boolean, out: Pairs<Int32Array>): Pairs<Int32Array> {
-  out.clear();
-  let lx = NaN, ly = NaN;
-  for (let i = from; i < to; i++) {
-    const x = Math.round(A + c[2 * i] * S), y = Math.round(B + c[2 * i + 1] * S);
-    if (x !== lx || y !== ly) { out.push(x, y); lx = x; ly = y; }
+  const count = to - from;
+  out.ensure(count);
+  const oa = out.a;
+  let w = 0, lx = NaN, ly = NaN;
+  for (let i = from << 1, end = to << 1; i < end; i += 2) {
+    const x = Math.round(A + c[i] * S), y = Math.round(B + c[i + 1] * S);
+    if (x !== lx || y !== ly) { oa[w++] = x; oa[w++] = y; lx = x; ly = y; }
   }
-  if (closed && out.n > 1 && out.x(0) === lx && out.y(0) === ly) out.n--;
+  let n = w >> 1;
+  if (closed && n > 1 && oa[0] === lx && oa[1] === ly) n--;
+  out.n = n;
   return out;
 }
 
 /** A ring's pairs reversed, as a new array. */
 function reversed(r: Pairs<Int32Array>): Int32Array {
-  const a = new Int32Array(2 * r.n);
-  for (let i = 0, j = r.n - 1; i < r.n; i++, j--) { a[2 * i] = r.a[2 * j]; a[2 * i + 1] = r.a[2 * j + 1]; }
+  const n = r.n, ra = r.a;
+  const a = new Int32Array(n << 1);
+  for (let i = 0, j = (n - 1) << 1, end = n << 1; i < end; i += 2, j -= 2) { a[i] = ra[j]; a[i + 1] = ra[j + 1]; }
   return a;
 }
 
@@ -250,53 +282,65 @@ function reversed(r: Pairs<Int32Array>): Int32Array {
 export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, FlatMvtFeature[]> = new Map()): Map<string, FlatMvtFeature[]> {
   const N = 2 ** t.z;
   const S = (t.extent * N) / 2 ** pt.order; // output units per relative unit
+  const invS = 1 / S;
   const min = -t.buffer, max = t.extent + t.buffer;
   const tol = t.simplify ?? 0;
+  const tolSq = tol * tol;
   // The tile may need drawing once, or (at the lowest zooms, near the antimeridian) also one world over.
   for (const k of [0, -1, 1]) {
     const A = ((pt.ax + k) * N - t.x) * t.extent;
     const B = (pt.ay * N - t.y) * t.extent;
     if (A + pt.maxX * S < min || A + pt.minX * S > max) continue;
     // Each output unit is (min..max) in relative units: (v - A) / S.
-    const r0 = (min - A) / S, r1 = (max - A) / S, s0 = (min - B) / S, s1 = (max - B) / S;
+    const r0 = (min - A) * invS, r1 = (max - A) * invS, s0 = (min - B) * invS, s1 = (max - B) * invS;
+    const r0m = r0 + invS, r1m = r1 - invS, s0m = s0 + invS, s1m = s1 - invS;
     for (const layer of pt.layers) {
-      const bb = layer.bbox, c = layer.coords, ps = layer.partStart;
-      const inside = (i: number) => bb[i * 4] >= r0 && bb[i * 4 + 2] <= r1 && bb[i * 4 + 1] >= s0 && bb[i * 4 + 3] <= s1;
-      const misses = (i: number) => bb[i * 4 + 2] < r0 || bb[i * 4] > r1 || bb[i * 4 + 3] < s0 || bb[i * 4 + 1] > s1;
+      const bb = layer.bbox, c = layer.coords, ps = layer.partStart, fs = layer.featureStart, outerArr = layer.outer;
       const list: FlatMvtFeature[] = [];
-      for (let fi = 0; fi < layer.features.length; fi++) {
-        const f = layer.features[fi], p0 = layer.featureStart[fi], p1 = layer.featureStart[fi + 1];
+      for (let fi = 0, nf = layer.features.length; fi < nf; fi++) {
+        const f = layer.features[fi], p0 = fs[fi], p1 = fs[fi + 1];
         const geometry: Int32Array[] = [];
         if (f.type === MVT_POINT) {
           // A point belongs to one tile only: keep it if it falls inside, without buffer.
           for (let p = p0; p < p1; p++) {
-            const v = ps[p], x = Math.round(A + c[2 * v] * S), y = Math.round(B + c[2 * v + 1] * S);
+            const v2 = ps[p] << 1, x = Math.round(A + c[v2] * S), y = Math.round(B + c[v2 + 1] * S);
             if (x >= 0 && x < t.extent && y >= 0 && y < t.extent) { const a = new Int32Array(2); a[0] = x; a[1] = y; geometry.push(a); }
           }
         } else if (f.type === MVT_LINESTRING) {
           for (let p = p0; p < p1; p++) {
-            if (misses(p)) continue;
+            const p4 = p << 2;
+            const bx0 = bb[p4], by0 = bb[p4 + 1], bx1 = bb[p4 + 2], by1 = bb[p4 + 3];
+            if (bx1 < r0 || bx0 > r1 || by1 < s0 || by0 > s1) continue;
             const pts = toOutput(c, ps[p], ps[p + 1], A, B, S, false, outBuf);
-            const emit = (piece: Pairs<Int32Array>) => {
-              const d = tol > 0 ? simplifyLineFlat(piece, tol, simpBuf) : piece;
+            if (bx0 >= r0 && bx1 <= r1 && by0 >= s0 && by1 <= s1) {
+              const d = tol > 0 ? simplifyLineFlat(pts, tol, simpBuf) : pts;
               if (d.n > 1) geometry.push(d.copy());
-            };
-            if (inside(p)) emit(pts);
-            else clipLineFlat(pts, min, max, (piece) => emit(dedupeRoundedFlat(piece, false, roundBuf)));
+            } else {
+              clipLineFlat(pts, min, max, (piece) => {
+                const r = dedupeRoundedFlat(piece, false, roundBuf);
+                const d = tol > 0 ? simplifyLineFlat(r, tol, simpBuf) : r;
+                if (d.n > 1) geometry.push(d.copy());
+              });
+            }
           }
         } else {
           // Outer rings are counter-clockwise on the ground; MVT wants them with positive area in
           // y-down pixels, so every ring is reversed. A hole whose outer ring is gone is dropped.
           let outerKept = false;
           for (let p = p0; p < p1; p++) {
-            const isOuter = layer.outer[p] === 1;
+            const isOuter = outerArr[p] === 1;
             if (!isOuter && !outerKept) continue;
-            if (misses(p)) { if (isOuter) outerKept = false; continue; }
+            const p4 = p << 2;
+            const bx0 = bb[p4], by0 = bb[p4 + 1], bx1 = bb[p4 + 2], by1 = bb[p4 + 3];
+            if (bx1 < r0 || bx0 > r1 || by1 < s0 || by0 > s1) { if (isOuter) outerKept = false; continue; }
             let ring = toOutput(c, ps[p], ps[p + 1], A, B, S, true, outBuf);
-            if (!inside(p)) ring = dedupeRoundedFlat(clipRingFlat(ring, min, max), true, roundBuf);
+            if (!(bx0 >= r0 && bx1 <= r1 && by0 >= s0 && by1 <= s1)) {
+              const mask = (bx0 < r0m ? 1 : 0) | (bx1 > r1m ? 2 : 0) | (by0 < s0m ? 4 : 0) | (by1 > s1m ? 8 : 0);
+              ring = dedupeRoundedFlat(clipRingFlat(ring, min, max, mask), true, roundBuf);
+            }
             if (tol > 0) ring = simplifyRingFlat(ring, tol, simpBuf);
             // Rings smaller than the tolerance squared are specks at this zoom: drop them (an outer ring takes its holes along).
-            if (ring.n < 3 || (tol > 0 && Math.abs(ringAreaFlat(ring)) < tol * tol)) { if (isOuter) outerKept = false; continue; }
+            if (ring.n < 3 || (tol > 0 && Math.abs(ringAreaFlat(ring)) < tolSq)) { if (isOuter) outerKept = false; continue; }
             if (isOuter) outerKept = true;
             geometry.push(reversed(ring));
           }
