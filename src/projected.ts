@@ -26,7 +26,7 @@ export interface SourceLayer {
 
 export interface ProjectedLayer {
   name: string;
-  features: { id?: number; type: 1 | 2 | 3; properties: Record<string, PropValue> }[];
+  features: { id?: number; unsafeId?: true; type: 1 | 2 | 3; properties: Record<string, PropValue> }[];
   /** Feature i has parts featureStart[i] .. featureStart[i + 1] - 1. Points: one part per point. */
   featureStart: Uint32Array;
   /** Part p has vertices partStart[p] .. partStart[p + 1] - 1. */
@@ -240,7 +240,8 @@ export function projectTile(source: SourceLayer[] | FlatLayer[], order: number, 
         closePart(from);
       }
       const id = typeof f.id === "bigint" ? (Number.isSafeInteger(Number(f.id)) ? Number(f.id) : undefined) : f.id;
-      features.push({ id, type: type as 1 | 2 | 3, properties: cleanProps(f.properties) });
+      const unsafeId = f.id !== undefined && !Number.isSafeInteger(id);
+      features.push({ id, ...(unsafeId ? { unsafeId: true as const } : {}), type: type as 1 | 2 | 3, properties: cleanProps(f.properties) });
     }
     featureStart[features.length] = q;
     vertices += nv;
@@ -345,7 +346,7 @@ export function renderTile(pt: ProjectedTile, t: Target, out: Map<string, FlatMv
             geometry.push(reversed(ring));
           }
         }
-        if (geometry.length) list.push({ id: f.id, type: f.type, geometry, properties: f.properties });
+        if (geometry.length) list.push({ id: f.id, ...(f.unsafeId ? { unsafeId: f.unsafeId } : {}), type: f.type, geometry, properties: f.properties });
       }
       if (!list.length) continue;
       const prev = out.get(layer.name);

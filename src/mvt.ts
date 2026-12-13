@@ -7,6 +7,8 @@ export type PropValue = string | number | boolean;
 
 export interface MvtFeature {
   id?: number;
+  /** The source ID could not be represented exactly as a JavaScript number. */
+  unsafeId?: true;
   type: 1 | 2 | 3;
   /** Integer tile coordinates. Points: one part per point. Lines: one part per line. Polygons: one part per ring, open (no repeated first point), outer rings clockwise in y-down coordinates. */
   geometry: [number, number][][];
@@ -16,6 +18,7 @@ export interface MvtFeature {
 /** An MvtFeature whose parts are flat x, y pairs (as the Mercator path makes them). */
 export interface FlatMvtFeature {
   id?: number;
+  unsafeId?: true;
   type: 1 | 2 | 3;
   geometry: Int32Array[];
   properties: Record<string, PropValue>;

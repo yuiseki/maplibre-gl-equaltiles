@@ -15,6 +15,7 @@ import { GRID_ZOOM_OFFSET, gridToTile } from "./healpix-crs.js";
 import { flipFlatLayers, flipLayers, type FlatMvtLayer } from "./native.js";
 import { decodeMltFlat, decodeMvtFlat, type FlatLayer } from "./flat.js";
 import { simplifyLine, simplifyRing } from "./simplify.js";
+import { stitchFlatFeatures } from "./stitch.js";
 
 /** The catalog file of a bundle (SPEC.md section 7). */
 export interface EqualTilesIndex {
@@ -86,6 +87,8 @@ export interface ArchiveOptions {
   minZoom?: number;
   /** Douglas–Peucker tolerance in output units (extent 4096). Default 1. */
   simplify?: number;
+  /** Stitch exactly matching line paths and polygon shells within each Mercator tile. Default false. */
+  stitchFeatures?: boolean;
   /** HTTP range requests in flight at once, per archive. Default 16. */
   maxRequests?: number;
   /** Total vertices kept in the cache of projected tiles (8 bytes each). Default 8 million. */
@@ -255,6 +258,7 @@ export class EqualTilesArchive {
       extent: options.extent ?? 4096,
       buffer: options.buffer ?? 64,
       simplify: options.simplify ?? 1,
+      stitchFeatures: options.stitchFeatures ?? false,
       maxRequests: options.maxRequests ?? 16,
       cacheVertices: options.cacheVertices ?? 8_000_000,
       wholeFeatures: options.wholeFeatures ?? false,
@@ -485,12 +489,19 @@ export class EqualTilesArchive {
     for (const list of projected) for (const pt of list) if (pt) renderTile(pt, target, layers);
     // Floor layers: large polygons only (area in output units: (extent / 512 px)^2 per square pixel).
     const minArea = this.opts.floorMinArea * (this.opts.extent / 512) ** 2;
-    for (const name of floorNames) {
-      const f = layers.get(name);
-      if (f) layers.set(name, mergePolygons(dropSmallPolygons(f, minArea)));
+    const output: EncodableLayer[] = [];
+    for (const [name, fragments] of layers) {
+      const floor = floorNames.has(name);
+      let features = floor || below ? dropSmallPolygons(fragments, minArea) : fragments;
+      if (this.opts.stitchFeatures) {
+        features = stitchFlatFeatures(features);
+      }
+      if (floor) features = mergePolygons(features);
+      if (floor && below) features = dropSmallPolygons(features, minArea);
+      if (overview) features = mergePolygons(features);
+      if (features.length) output.push({ name, extent: this.opts.extent, features });
     }
-    if (below) for (const [name, f] of layers) layers.set(name, dropSmallPolygons(f, minArea));
-    return encodeMvt([...layers].filter(([, f]) => f.length).map(([name, features]) => ({ name, extent: this.opts.extent, features: overview ? mergePolygons(features) : features })));
+    return encodeMvt(output);
   }
 
   /**

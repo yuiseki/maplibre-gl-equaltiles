@@ -139,6 +139,7 @@ The tiles are drawn as they are, so the map cannot undo it.
 | `cacheTileBytes` | `67108864` | Bytes of finished Mercator tiles kept. |
 | `bundles` | `{}` | Options for one bundle, by its URL, over the options above: `{ "https://…/osm-world-buildings": { wholeFeatures: true } }`. |
 | `simplify` | `1` | Douglas–Peucker tolerance in output units (extent 4096). Rings smaller than its square are dropped. |
+| `stitchFeatures` | `false` | Join unambiguous lines and polygon shells with identical properties and feature IDs before encoding each Mercator tile. See Limits. |
 | `maxSourceTiles` | `32` | Inside the bundle's range: if one Mercator tile would need more EqualTiles tiles than this, return an empty tile. |
 | `maxRequests` | `16` | HTTP range requests in flight per archive. |
 | `cacheVertices` | `8000000` | Vertices kept in the cache of projected tiles (8 bytes each). |
@@ -363,8 +364,11 @@ the Earth; fill this layer for the ocean, and keep the background for "outside".
 
 - MapLibre calls protocol handlers on the main thread; the handler only forwards the request to
   a worker, so the main thread stays free while tiles are built.
-- Polygons are cut at EqualTiles tile edges, and those cuts stay in the output. Fills look right;
-  an outline drawn with a `line` layer on polygon edges would show the cuts.
+- Polygons are cut at EqualTiles tile edges. By default those cuts stay in the output and can show
+  as outlines. Set `stitchFeatures: true` for a bundle to remove exactly matching cuts within each
+  Mercator tile. A reversed edge shared by two matching single shells is removed only when the
+  result is one ring with the same integer area. Lines with matching properties and IDs join at
+  exact endpoints of degree two. Holes, ambiguous junctions, and unmatched cuts stay in the output.
 - Overview zooms of the OSM base bundle read every order-4 tile in view: a world view downloads
   about 10 MB once (with `overview.layers`, unused layers are still downloaded, then dropped).
 - Elevation bundles are read (see above), raster image bundles not yet.
